@@ -3465,7 +3465,7 @@ The session log says so once per session. Playback itself is unaffected.
 
 All fields default to safe values; the tables below are the full set. Options with a longer contract have a details section after the tables. More depth on the media-related ones is in [formats.md](formats.md).
 
-Every field is a `var`. All but three are also `init` parameters. The three exceptions are `sourceDiagnosticsContext`, `softwareDVRRetention` and `liveDVRByteBudget`: set them as properties after `LoadOptions(...)`.
+Every field is a `var`. All but four are also `init` parameters. The four exceptions are `sourceDiagnosticsContext`, `softwareDVRRetention`, `liveDVRByteBudget` and `confirmsAtmosOnHeldSourceConnection`: set them as properties after `LoadOptions(...)`.
 
 A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on a running session. `isLive`, `audioOnly`, `nativeRemoteHLS`, `sequentialOrigin`, `sourceDiagnosticsContext`, `heldSourceConnection`, `sharesSourceBytes`, `sourceByteStoreMemoryBytes`, `sharedOutputRole` and `decryption` identify the session and cannot be corrected (see [Correcting a `LoadOption`](#correcting-a-loadoption-without-restarting-the-item)).
 
@@ -3481,6 +3481,7 @@ A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on
 | `sourceTailPrefetchBytes` | nil (64 KB) | How much of the source's tail is fetched beside its head at open. Clamped to 64 KB...4 MB. See [`sourceTailPrefetchBytes`](#sourcetailprefetchbytes). |
 | `boundsResumedHeadFetch` | false | Ask for only the first 4 MB when a VOD load starts at a resume position. See [`boundsResumedHeadFetch`](#boundsresumedheadfetch). |
 | `heldSourceConnection` | false | Ask the source **once** and pull it, instead of asking again every 8 to 16 MB of drain (AE#377). **Names the session.** See [`heldSourceConnection`](#heldsourceconnection). |
+| `confirmsAtmosOnHeldSourceConnection` | false | With `heldSourceConnection`, still let `confirmAtmos` run its pass on a handle of its own. Set it when the host holds the connection for throughput, not because the origin refuses a second request. `sequentialOrigin` and an origin limited to one request still decline the pass. The I-frame rendition and background stills keep declining on a held connection. Property only, not an `init` parameter. |
 | `sharesSourceBytes` | false | Every reader of an HTTP(S) VOD source shares the bytes the session already fetched, so a range crosses the link once. **Names the session.** See [`sharesSourceBytes`](#sharessourcebytes). |
 | `sourceByteStoreMemoryBytes` | nil | Memory the `sharesSourceBytes` store may hold. nil is 64 MiB on iOS, tvOS and visionOS, 256 MiB on macOS. **Names the session.** |
 | `sequentialOrigin` | false | Declare an origin that fakes its range answers: one long-lived unranged GET, no ranged probes, a non-seekable byte source (pb). See [`sequentialOrigin`](#sequentialorigin). |
