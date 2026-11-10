@@ -1534,6 +1534,15 @@ The target is shown only for a hold the engine will actually end: after the sess
 
 **What the host must do:** key the bar's visibility on `$playbackPhase` and its value on `fraction`. Fall back to an indeterminate spinner when `fraction` is nil. For a spoken status (VoiceOver), `fraction` changes in steps of at least 0.1 s of buffer, so announce on a coarser grid of your own.
 
+**Skip targets.** `prefetchLandings(atSeconds:)` tells the source reader where the host may skip to ("Skip intro", "Skip recap"), as times on the axis `seek(to:)` takes.
+
+- The reader fetches two 4 MB blocks at each target in the background, only while the read window has room to spare.
+- A seek into them is served from memory, and the stream reconnects behind them.
+- A target the read window will reach or read through on its own gets nothing held (the cutoff is under [Source connections](architecture-native.md#source-connections)).
+- Each call replaces the previous set. An empty array clears it.
+- Matroska reads its index on the first seek, so targets the index does not cover yet are retried after 2, 5, 15 and 30 s.
+- No effect on a local file, a disc or live.
+
 #### Seek events
 
 `seekEvents` publishes `.began`, `.landed(renderedTime:)`, `.stalled`, `.superseded` and `.rejected(SeekEvent.Rejection)`. Each carries its `target`, an `id` that spans the seek, and a `SeekEvent.Origin`:
