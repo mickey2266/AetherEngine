@@ -1104,11 +1104,10 @@ The engine publishes the system Now-Playing card and answers the remote commands
 
   | Link | Cutoff |
   |---|---|
-  | Slow, against a quick reconnect | below 8 MB, down to 256 KB |
-  | Speed or latency not measured yet | 8 MB |
-  | Fast, with a slow first byte | above 8 MB, up to 32 MB |
+  | Speed or latency not measured yet, or live | 8 MB |
+  | Measured | link rate times the last request's time to first byte, kept between 8 MB and 32 MB |
 
-  An origin that is pacing requests after a 429 or 503, one limited to a single request, and a held connection never go below 8 MB, since each reconnect there costs more. Time parked behind a full window does not count toward download speed. The landing prefetch uses the same cutoff to decide which skip targets the window will read through.
+  The cutoff never drops below 8 MB, so a slow link reads through rather than paying for a new request. The link rate is measured over bursts of delivery, so time parked behind a full window or a stall does not count toward it. The landing prefetch uses the same cutoff to decide which skip targets the window will read through.
 - **Scrubbing back.** When a seek discards the read window, the player keeps up to eight complete 4 MiB blocks nearest the cursor. A return to those bytes needs no new request. They take only free room in the block cache or an older kept block's place, never a block fetched over the network.
 - **Detour block budget** ([`detourBlockBudgetSeconds`](api.md#detourblockbudgetseconds)). A detour block waits at most 4 s before the reader gives up on it and reconnects at that offset (#93). A host whose origin serves only the blocks it already holds at once can lower that wait for one load. `DemuxerOpenProfile` carries it to the playback reader and every reopen.
 - **Tail prefetch and resumed head** ([`sourceTailPrefetchBytes`](api.md#sourcetailprefetchbytes), [`boundsResumedHeadFetch`](api.md#boundsresumedheadfetch)). An open asks for the head and, beside it, for the last 64 KB (#281). A host can raise the second for files with a large index at the end, and bound the first to 4 MB when the load resumes somewhere else. Both are set in `playbackOpenProfile`, so the probe, the loaders and the reload rebuild agree.

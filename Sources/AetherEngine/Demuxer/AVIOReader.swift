@@ -1252,13 +1252,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// How far past the frontier a forward seek is read through rather than reconnected for.
     /// Caller holds `winCond`.
-    ///
-    /// `adaptiveLimit` is `effectiveForwardLimit` for this read. Below the fixed limit it wins: the
-    /// link is slow enough that a new request is the cheaper way there. At the fixed limit, the
-    /// reach grows with the link as below.
-    private func forwardSeekReachLocked(adaptiveLimit: Int64) -> Int64 {
+    private func forwardSeekReachLocked() -> Int64 {
         let floor = Int64(Self.seekKeepForwardLimit)
-        if adaptiveLimit < floor { return adaptiveLimit }
         guard !isLive, linkBytesPerSecond > 0, lastFirstDataMs > 0 else { return floor }
         let reach = Int64(linkBytesPerSecond * lastFirstDataMs / 1_000)
         return min(max(reach, floor), Int64(Self.seekKeepForwardCeiling))
@@ -3488,12 +3483,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let endedByRangeEnd = connEndedAtRangeEnd
             let status = connStatus
             let retryAfter = connRetryAfter
-            let forwardLimit = Self.effectiveForwardLimit(
-                bytesPerSecond: throughput.ewmaBytesPerSecond,
-                ttfbSeconds: lastConnectTTFBSeconds,
-                heldConnection: heldConnectionEnabled,
-                requiresSerialRequests: serialOrigin,
-                paced: pacedOrigin)
             let preserveByteZeroNearEOF = (openPhaseActive || indexPassActive)
                 && boundedInitialFetch == nil
                 && !heldConnectionEnabled
@@ -3501,7 +3490,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 && winStart == 0
                 && fileSize - curPosition <= SourcePrewarmPlan.maxTrailingSpanBytes
 
-            if curPosition > frontier + forwardSeekReachLocked(adaptiveLimit: forwardLimit) {
+            if curPosition > frontier + forwardSeekReachLocked() {
                 let nearEOFTailLen = preserveByteZeroNearEOF ? Int(fileSize - curPosition) : 0
                 winCond.unlock()
                 if serveLanding(at: curPosition) { continue }
@@ -4107,8 +4096,6 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         // Outside `winCond`, as the read path takes it: it asks the origin budget for the URL.
         let eligible = detourEligible
-        let serial = originRequiresSerialRequests
-        let paced = OriginRequestBudget.shared.isPaced(requestURL())
         winCond.lock()
         let size = fileSize
         let pos = position
@@ -4116,12 +4103,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let ahead = window.count - max(0, Int(position - winStart))
         let rate = linkBytesPerSecond
         let media = mediaBytesPerSecond
-        let reach = forwardSeekReachLocked(adaptiveLimit: Self.effectiveForwardLimit(
-            bytesPerSecond: throughput.ewmaBytesPerSecond,
-            ttfbSeconds: lastConnectTTFBSeconds,
-            heldConnection: heldConnectionEnabled,
-            requiresSerialRequests: serial,
-            paced: paced))
+        let reach = forwardSeekReachLocked()
         winCond.unlock()
 
         dropLandingBlocks(before: pos - Self.landingKeepBehind)

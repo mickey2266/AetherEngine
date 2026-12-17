@@ -36,10 +36,10 @@ the public-API contract.
   now `WAVE_7_1` (L R C LFE Rls Rrs Ls Rs), FFmpeg's order exactly. Measured on an Apple TV 4K into a Samsung
   HW-Q990F with Dolby's TrueHD 7.1 Channel Check on the software path: the same channels re-encoded to FLAC in
   each order played right only with the back pair in Rls/Rrs.
-- **A forward seek's read-through cutoff now shrinks on a slow link and grows on a fast one.** The cutoff below
-  which a forward seek keeps the open connection could only shrink below 8 MB (on a slow link) or only grow above
-  it (on a fast link with a slow first byte), depending on the build. It now does both, from 256 KB to 32 MB, and
-  the landing prefetch reads the same cutoff. See
+- **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
+  cutoff could shrink to 256 KB on a slow link and never grew past 8 MB, so a fast link with a slow first byte
+  reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
+  request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
 - **The player no longer freezes for 2 to 5 s right after playback starts while the audio route comes up
   (AE#1287, reported by @l984-451).** The `audioRoute` log lines read `AVAudioSession` on the main actor at
