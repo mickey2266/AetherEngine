@@ -11,6 +11,9 @@ struct RangeIgnoringOriginTests {
 
     private static let avseekSize: Int32 = 65536
     private let mb = 1024 * 1024
+    /// The persistent reader's range length. The bodies below are sized from it, so each test
+    /// crosses a range boundary whatever the shipped length is.
+    private let range = AVIOReader.persistentRangeBytes
 
     private final class FirstClaim: @unchecked Sendable {
         private let lock = NSLock()
@@ -114,10 +117,10 @@ struct RangeIgnoringOriginTests {
         #expect(strays.isEmpty, "ranged requests past the open: \(strays.map(\.element))")
     }
 
-    @Test("an origin that ignores Range is read forward-only past the 32 MB range boundary",
+    @Test("an origin that ignores Range is read forward-only past the range boundary",
           .timeLimit(.minutes(3)))
     func forwardOnlyPastTheRangeBoundary() throws {
-        let total = Int64(72 * mb)
+        let total = range + Int64(40 * mb)
         let maybe = ThrottledOriginServer(totalSize: total, throttleUs: 500, patternedBody: true,
                                           respond: { _, _, _ in .serve200 })
         let server = try #require(maybe)
@@ -132,7 +135,7 @@ struct RangeIgnoringOriginTests {
     @Test("a cold open that was refused once does not hide an origin that ignores Range",
           .timeLimit(.minutes(3)))
     func refusedColdOpenStillFindsTheIgnoredRange() throws {
-        let total = Int64(72 * mb)
+        let total = range + Int64(40 * mb)
         let once = FirstClaim()
         let respond: @Sendable (Int, Int64, String) -> ThrottledOriginServer.Directive = { _, offset, _ in
             offset == 0 && once.take() ? .status(503) : .serve200
@@ -153,7 +156,7 @@ struct RangeIgnoringOriginTests {
     @Test("an origin that honours Range keeps the seekable path and its range refills",
           .timeLimit(.minutes(3)))
     func honouringOriginIsUnaffected() throws {
-        let total = Int64(40 * mb)
+        let total = range + Int64(8 * mb)
         let server = try #require(ThrottledOriginServer(totalSize: total, throttleUs: 500))
         defer { server.stop() }
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!)
@@ -168,17 +171,17 @@ struct RangeIgnoringOriginTests {
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
         defer { buf.deallocate() }
         var read: Int64 = 0
-        while read < 36 * Int64(mb) {
+        while read < range + Int64(4 * mb) {
             let n = reader.read(into: buf, size: Int32(chunk))
             #expect(n > 0, "read failed at \(read)")
             if n <= 0 { break }
             read += Int64(n)
         }
-        #expect(read >= 36 * Int64(mb))
+        #expect(read >= range + Int64(4 * mb))
         #expect(server.rangeHeaderPresence.allSatisfy { $0 }, "a ranged source asked for an unranged GET")
         // AE#958: the refill re-reads the held bytes before the boundary to check the origin.
-        #expect(server.requestedRanges.contains { $0.start == 32 * Int64(mb) - Int64(AVIOReader.rangeCheckBytes) },
-                "the refill at the 32 MB boundary never asked for its range")
+        #expect(server.requestedRanges.contains { $0.start == range - Int64(AVIOReader.rangeCheckBytes) },
+                "the refill at the range boundary never asked for its range")
         #expect(!server.requestLog.contains { $0.start == 1 && $0.end == 1 },
                 "an honoured range needs no confirmation")
     }
@@ -186,7 +189,7 @@ struct RangeIgnoringOriginTests {
     @Test("an origin that honours Range and refused the cold open once keeps the seekable path",
           .timeLimit(.minutes(3)))
     func refusedColdOpenOnHonouringOriginStaysSeekable() throws {
-        let total = Int64(40 * mb)
+        let total = range + Int64(8 * mb)
         let once = FirstClaim()
         let respond: @Sendable (Int, Int64, String) -> ThrottledOriginServer.Directive = { _, offset, _ in
             offset == 0 && once.take() ? .status(503) : .serve206
@@ -205,16 +208,16 @@ struct RangeIgnoringOriginTests {
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk)
         defer { buf.deallocate() }
         var read: Int64 = 0
-        while read < 36 * Int64(mb) {
+        while read < range + Int64(4 * mb) {
             let n = reader.read(into: buf, size: Int32(chunk))
             #expect(n > 0, "read failed at \(read)")
             if n <= 0 { break }
             read += Int64(n)
         }
-        #expect(read >= 36 * Int64(mb))
+        #expect(read >= range + Int64(4 * mb))
         // AE#958: the refill re-reads the held bytes before the boundary to check the origin.
-        #expect(server.requestedRanges.contains { $0.start == 32 * Int64(mb) - Int64(AVIOReader.rangeCheckBytes) },
-                "the refill at the 32 MB boundary never asked for its range")
+        #expect(server.requestedRanges.contains { $0.start == range - Int64(AVIOReader.rangeCheckBytes) },
+                "the refill at the range boundary never asked for its range")
         #expect(!server.requestLog.contains { $0.start == 1 && $0.end == 1 },
                 "an honoured range needs no confirmation")
     }
@@ -222,7 +225,7 @@ struct RangeIgnoringOriginTests {
     @Test("a 200 on a cache miss at the open does not take the seekable path away",
           .timeLimit(.minutes(3)))
     func cacheMissAtTheOpenIsConfirmedAway() throws {
-        let total = Int64(40 * mb)
+        let total = range + Int64(8 * mb)
         let once = FirstClaim()
         let respond: @Sendable (Int, Int64, String) -> ThrottledOriginServer.Directive = { _, offset, _ in
             offset == 0 && once.take() ? .serve200 : .serve206
