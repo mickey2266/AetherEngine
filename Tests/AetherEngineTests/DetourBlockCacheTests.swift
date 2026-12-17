@@ -310,8 +310,10 @@ struct DetourCacheWorkingSetReaderTests {
         defer { server.stop() }
         // The detour fetch's interactive budget is a wall clock; see Issue782RestartReanchorTests. So is
         // idle release: on a loaded runner a pass can outlast its 30 s, and the release would shrink the
-        // cache between passes. What is measured here is growth, not release.
+        // cache between passes. What is measured here is growth, not release. The 16 MB window keeps
+        // all twelve regions behind it after the 80 MB forward read, whatever the shipped window is.
         let reader = AVIOReader(url: URL(string: "http://127.0.0.1:\(server.port)/movie.bin")!,
+                                windowHighWater: 16 * 1024 * 1024,
                                 detourIdleSeconds: 3600, detourFetchBudget: 30)
         defer { reader.markClosed(); reader.close() }
         try reader.open()
