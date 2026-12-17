@@ -30,6 +30,9 @@ final class IFrameJPEGBuilder {
     private let lock = NSLock()
     private var built: [Int: Data] = [:]
     private var builtOrder: [Int] = []
+    /// One tone-map graph for every still of the session: each still is decoded by a context of its
+    /// own, and all of them have the same source format and output size.
+    private let toneMapper = HDRToneMapper()
 
     init(keyframe: IFrameFragmentBuilder, width: Int, height: Int) {
         self.keyframe = keyframe
@@ -65,7 +68,7 @@ final class IFrameJPEGBuilder {
         }
         guard let source = keyframe.build(payload: payload, index: index, startSeconds: startSeconds,
                                           durationSeconds: durationSeconds),
-              let picture = Self.decode(source),
+              let picture = decode(source),
               let jpeg = Self.encode(picture, width: width, height: height) else { return nil }
         let fragment = Self.makeFragment(jpeg: jpeg, sequence: UInt32(truncatingIfNeeded: index + 1),
                                          startSeconds: startSeconds, durationSeconds: durationSeconds)
@@ -76,23 +79,18 @@ final class IFrameJPEGBuilder {
         return IFrameFragmentBuilder.Output(initSegment: initSegment, fragment: fragment)
     }
 
-    private static func decode(_ source: IFrameFragmentBuilder.Output) -> CGImage? {
+    private func decode(_ source: IFrameFragmentBuilder.Output) -> CGImage? {
         let context = FrameDecodeContext(reader: DataIOReader(parts: [source.initSegment, source.fragment]),
-                                         formatHint: "mp4")
+                                         formatHint: "mp4", toneMapper: toneMapper)
         defer { context.close() }
         do { try context.ensureOpen() } catch { return nil }
-        return context.decodeFrame(at: 0, mode: .thumbnail, targetWidth: defaultWidth,
+        return context.decodeFrame(at: 0, mode: .thumbnail, targetWidth: Self.defaultWidth,
                                    maxSize: nil, isCancelled: { false })
     }
 
     static func encode(_ image: CGImage, width: Int, height: Int) -> Data? {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                  bytesPerRow: 0, space: space,
-                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let scaled = ctx.makeImage() else { return nil }
+        guard let scaled = isEncodable(image, width: width, height: height)
+            ? image : redraw(image, width: width, height: height) else { return nil }
         var last: Data?
         for quality in qualities {
             let out = NSMutableData()
@@ -106,23 +104,36 @@ final class IFrameJPEGBuilder {
         return last.flatMap { $0.count <= maxFrameBytes ? $0 : nil }
     }
 
+    /// The tone-mapped still is usually already what the JPEG wants: the output size, sRGB, 8-bit
+    /// RGB with the fourth byte unused. Drawing it into a context of the same size and format
+    /// changes no pixel, so it is encoded as it is.
+    static func isEncodable(_ image: CGImage, width: Int, height: Int) -> Bool {
+        image.width == width && image.height == height
+            && image.bitsPerComponent == 8 && image.bitsPerPixel == 32
+            && image.alphaInfo == .noneSkipLast
+            && image.bitmapInfo.intersection(.byteOrderMask).rawValue == 0
+            && image.colorSpace?.name == CGColorSpace.sRGB
+    }
+
+    private static func redraw(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
+
     // MARK: - ISO BMFF
 
-    private static func box(_ type: String, _ body: Data) -> Data {
-        var out = Data()
-        out.append(be32(UInt32(8 + body.count)))
-        out.append(contentsOf: Array(type.utf8))
-        out.append(body)
-        return out
-    }
+    private static func box(_ type: String, _ body: Data) -> Data { InitSegmentBoxes.box(type, body) }
     private static func fullBox(_ type: String, version: UInt8, flags: UInt32, _ body: Data) -> Data {
-        var head = be32(flags & 0x00FF_FFFF)
-        head[head.startIndex] = version
-        return box(type, cat([head, body]))
+        InitSegmentBoxes.fullBox(type, version: version, flags: flags, body)
     }
-    private static func be16(_ v: UInt16) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
-    private static func be32(_ v: UInt32) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
-    private static func be64(_ v: UInt64) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
+    private static func be16(_ v: UInt16) -> Data { Data(InitSegmentBoxes.bigEndian16(v)) }
+    private static func be32(_ v: UInt32) -> Data { Data(InitSegmentBoxes.bigEndian(v)) }
+    private static func be64(_ v: UInt64) -> Data { Data(InitSegmentBoxes.bigEndian64(v)) }
     private static func zeros(_ n: Int) -> Data { Data(count: n) }
     private static let unityMatrix: Data = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000]
         .reduce(into: Data()) { $0.append(be32($1)) }

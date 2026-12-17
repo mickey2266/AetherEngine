@@ -9,13 +9,15 @@ import Foundation
 /// pool each of those holds one of only as many threads as there are cores, and on a 3-core CI
 /// runner a handful of them at once starved every other test, the time-limit watchdogs included.
 /// A sync test runs where its caller runs, so preferring the executor here moves the whole body.
+/// Below iOS / tvOS 18 and macOS 15 there is no task executor and the body stays on the pool; CI
+/// runs the suite on a current macOS only.
 struct OffCooperativePoolTrait: SuiteTrait, TestTrait, TestScoping {
     var isRecursive: Bool { true }
 
     func provideScope(for test: Test, testCase: Test.Case?,
                       performing function: @Sendable () async throws -> Void) async throws {
         guard testCase != nil else { return try await function() }
-        if #available(visionOS 2, *) {
+        if #available(iOS 18, tvOS 18, macOS 15, visionOS 2, *) {
             try await withTaskExecutorPreference(BlockingExecutor.shared) { try await function() }
         } else {
             try await function()
@@ -35,7 +37,8 @@ extension Trait where Self == OffCooperativePoolTrait {
 /// took the 3-core runner from the timing tests beside them. One lane keeps them to one core.
 /// The time a case waits for the lane counts against its `.timeLimit`, so a suite of short
 /// deadlock watchdogs (`DoviComposeAsyncTests`) takes the plain trait instead, and a suite that
-/// carries this one sets no `.timeLimit` under five minutes: on CI a one-line test waited 71 s here.
+/// carries this one sets no `.timeLimit` under ten minutes: on CI a one-line test waited 71 s here,
+/// and by 2026-12-12 cases late in the queue waited 240 to 330 s.
 struct OneLaneOffCooperativePoolTrait: SuiteTrait, TestTrait, TestScoping {
     var isRecursive: Bool { true }
 

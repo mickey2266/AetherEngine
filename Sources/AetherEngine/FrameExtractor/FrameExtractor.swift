@@ -209,9 +209,9 @@ public actor FrameExtractor: StillSource {
     }
 
     init(residentReader: IOReader, formatHint: String, identity: String,
-         residentBudget: Duration = .milliseconds(750)) {
+         residentBudget: Duration = .milliseconds(750), toneMapper: HDRToneMapper? = nil) {
         self.init(context: FrameDecodeContext(reader: residentReader, formatHint: formatHint,
-                                              residentBudget: residentBudget),
+                                              residentBudget: residentBudget, toneMapper: toneMapper),
                   yieldWhile: nil, residentIdentity: identity, idleInterval: Self.residentIdleInterval)
     }
 
@@ -469,6 +469,13 @@ public actor FrameExtractor: StillSource {
     /// suite's time limit on a fixed ten-second sleep.
     func setIdleIntervalForTesting(_ interval: Duration) {
         idleInterval = interval
+    }
+
+    /// Tests that park a read on an I/O gate widen the still read deadline: a runner that stalls
+    /// past 8 s between parking and releasing it otherwise fails the read, not the logic under test.
+    func setReadDeadlineForTesting(_ seconds: TimeInterval) async {
+        let context = self.context
+        await runOnQueue { context.readDeadlineSeconds = seconds }
     }
 
     /// Restart the idle countdown (called after every request). After `idleInterval`

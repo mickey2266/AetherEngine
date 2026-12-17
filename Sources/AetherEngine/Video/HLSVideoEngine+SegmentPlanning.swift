@@ -19,11 +19,10 @@ extension HLSVideoEngine {
 
     /// Whether the cue prewarm may run at all (AE#550).
     ///
-    /// The prewarm exists to make libavformat load a container index by seeking into the middle of the
-    /// file, and it is priced as "one or two byte-range reads, and a seek that fails fast where it
+    /// The prewarm exists to make libavformat load a container index by seeking, and it is priced as "one or two byte-range reads, and a seek that fails fast where it
     /// cannot". On a source the demuxer cannot reposition, the second half of that price is wrong:
     /// libavformat implements a forward seek on a non-seekable pb by READING and discarding, so the
-    /// prewarm walks to the middle of the source, and on an origin that answers exactly one unranged
+    /// prewarm walks to the index at the end of the source, and on an origin that answers exactly one unranged
     /// GET there is no second pass for the producer to read.
     ///
     /// Measured on a range-less HTTPS origin (a 30.9 MB MKV, `--sequential-origin`): the prewarm
@@ -48,12 +47,35 @@ extension HLSVideoEngine {
         !hasSegmentedReader && !isDASHSource && isSourceSeekable
     }
 
+    /// Containers whose demuxer reads its keyframe index on the first seek rather than at open:
+    /// Matroska and WebM (Cues stored after the clusters, `matroska_parse_cues`) and ASF (the simple
+    /// index object, `asf_build_simple_index`). Every other container either has its whole index after
+    /// the open (MP4 / MOV `stss`, AVI `idx1`, NUT) or none a seek could load (MPEG-TS, M2TS, MPEG-PS,
+    /// a disc title). There the seek bought nothing for the plan: on a remote MPEG-TS it was a byte-space
+    /// binary search that could run to the 10 s cap, and the index it left was too sparse to trust anyway.
+    static func cuePrewarmCanLoadIndex(containerFormatName: String?, isDiscSource: Bool) -> Bool {
+        guard !isDiscSource, let name = containerFormatName else { return false }
+        return AetherEngine.isMatroska(containerFormat: name)
+            || name.lowercased().split(separator: ",").contains { $0.hasPrefix("asf") }
+    }
+
+    /// True when the index the open read already covers the title, so the cue prewarm has nothing to
+    /// add (Matroska with its Cues before the clusters). Stricter at the tail than the plan's own check:
+    /// a short file whose stream-info scan happened to read most of it would pass the 60 s tail rule
+    /// with an index that stops short, and the prewarm is what would have filled it in.
+    static func keyframeIndexIsCompleteAtOpen(keyframes: [Int64], videoTimeBase: AVRational,
+                                              sourceDurationSeconds: Double) -> Bool {
+        keyframeIndexIsTrustworthy(
+            keyframes: keyframes, videoTimeBase: videoTimeBase, sourceDurationSeconds: sourceDurationSeconds,
+            maxTrailingGapSeconds: 2 * HLSVideoEngine.targetSegmentDuration)
+    }
+
     /// True when the indexed keyframe list is dense enough AND wide enough to trust for a keyframe-aligned plan (#64, #91).
     ///
     /// MPEG-TS / M2TS have no upfront keyframe table the way MKV Cues / MP4 stss do: the libavformat
-    /// index holds only what `avformat_find_stream_info` plus the mid-file cue-prewarm seek happened to
-    /// scan, so for a TS source it comes back sparse and clustered (e.g. one entry near the start, a
-    /// handful near the seek point). `buildKeyframeSegmentPlan` would then emit a single multi-thousand-
+    /// index holds only what `avformat_find_stream_info` and any seek happened to scan, so for a TS
+    /// source it comes back sparse and clustered (e.g. one entry near the start, a handful near a seek
+    /// point). `buildKeyframeSegmentPlan` would then emit a single multi-thousand-
     /// second first segment, and the `frag_custom` muxer buffers that whole span in libavformat's
     /// interleaver before its first flush, which on a 110 min Blu-ray climbed to ~13 GB of RAM and
     /// swapped until the device disk filled.
@@ -396,12 +418,13 @@ extension HLSVideoEngine {
     static func buildKeyframeSegmentPlan(
         keyframes: [Int64],
         videoTimeBase: AVRational,
-        sourceDurationSeconds: Double
+        sourceDurationSeconds: Double,
+        targetSeconds: Double = HLSVideoEngine.targetSegmentDuration
     ) -> [Segment] {
         guard keyframes.count >= 2 else { return [] }
         let tb = Double(videoTimeBase.num) / Double(videoTimeBase.den)
         guard tb > 0 else { return [] }
-        let target = Self.targetSegmentDuration
+        let target = targetSeconds
 
         let sorted = keyframes.sorted()
         let startPts0 = sorted[0]
@@ -478,7 +501,7 @@ extension HLSVideoEngine {
     /// sub-frame segments whose narrow [start,end) window can miss every demuxed keyframe, so the producer
     /// never cuts that index and the advertised-but-unproduced segment wedges playback. Well above a single
     /// frame (~40 ms) and well below a normal ~`targetSegmentDuration` segment, so only degenerate cluster
-    /// segments are affected.
+    /// segments are affected. A cut shorter than 2 s lowers it (`VODSegmentCut.shortSegmentFloorSeconds`).
     static let minSegmentDurationSeconds: Double = 1.0
 
     /// Fold every plan segment shorter than `minDurationSeconds` into a neighbour so no advertised segment
@@ -984,65 +1007,18 @@ extension HLSVideoEngine {
     /// (init forwarded unchanged) when the init is not parseable, has no `moov`/video track, or the video
     /// `stbl` carries no zero-sample `sdtp`.
     static func stripEmptyVideoSampleDependencyBox(fromInit initBytes: [UInt8]) -> [UInt8]? {
-        let b = initBytes
-        let n = b.count
-        guard n >= 8 else { return nil }
-
-        func u32(_ o: Int) -> UInt32? {
-            guard o >= 0, o + 4 <= n else { return nil }
-            return (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
-        }
-        func fourcc(_ o: Int) -> String? {
-            guard o >= 0, o + 4 <= n else { return nil }
-            return String(bytes: b[o..<o + 4], encoding: .ascii)
-        }
-        func boxes(in start: Int, _ end: Int) -> [(boxStart: Int, type: String, payloadStart: Int, boxEnd: Int)] {
-            var out: [(Int, String, Int, Int)] = []
-            var o = start
-            while o + 8 <= end {
-                guard let size = u32(o), size != 1, let t = fourcc(o + 4) else { break }
-                let boxSize = size == 0 ? (end - o) : Int(size)
-                guard boxSize >= 8, o + boxSize <= end else { break }
-                out.append((o, t, o + 8, o + boxSize))
-                o += boxSize
-            }
-            return out.map { (boxStart: $0.0, type: $0.1, payloadStart: $0.2, boxEnd: $0.3) }
-        }
-
-        guard let moov = boxes(in: 0, n).first(where: { $0.type == "moov" }) else { return nil }
-        let moovChildren = boxes(in: moov.payloadStart, moov.boxEnd)
-
-        for trak in moovChildren where trak.type == "trak" {
-            let trakChildren = boxes(in: trak.payloadStart, trak.boxEnd)
-            guard let mdia = trakChildren.first(where: { $0.type == "mdia" }) else { continue }
-            let mdiaChildren = boxes(in: mdia.payloadStart, mdia.boxEnd)
-            guard let hdlr = mdiaChildren.first(where: { $0.type == "hdlr" }),
-                  fourcc(hdlr.payloadStart + 8) == "vide" else { continue }   // hdlr: v/flags(4)+pre_defined(4)+handler_type(4)
-            guard let minf = mdiaChildren.first(where: { $0.type == "minf" }) else { continue }
-            let minfChildren = boxes(in: minf.payloadStart, minf.boxEnd)
-            guard let stbl = minfChildren.first(where: { $0.type == "stbl" }) else { continue }
-            let stblChildren = boxes(in: stbl.payloadStart, stbl.boxEnd)
-            // A fragmented init's stbl holds no samples; a zero-sample sdtp (box size 12 = 8 header +
-            // 4 version/flags, no per-sample bytes) is the anomaly Apple TV rejects. Leave any sdtp that
-            // actually describes samples (a non-fragmented init) untouched.
-            guard let sdtp = stblChildren.first(where: { $0.type == "sdtp" && ($0.boxEnd - $0.boxStart) == 12 })
+        guard initBytes.count >= 8 else { return nil }
+        let walk = InitSegmentBoxes(initBytes)
+        guard let moov = walk.moov else { return nil }
+        for (trak, mdia) in walk.videoTracks(in: moov) {
+            guard let minf = walk.child(mdia, "minf"),
+                  let stbl = walk.child(minf, "stbl"),
+                  // A fragmented init's stbl holds no samples; a zero-sample sdtp (box size 12 = 8 header +
+                  // 4 version/flags, no per-sample bytes) is the anomaly Apple TV rejects. Leave any sdtp that
+                  // actually describes samples (a non-fragmented init) untouched.
+                  let sdtp = walk.boxes(stbl.payload, stbl.end).first(where: { $0.type == "sdtp" && ($0.end - $0.start) == 12 })
             else { continue }
-
-            var out = Array(b[0..<sdtp.boxStart]) + Array(b[sdtp.boxEnd..<n])
-            let removed = sdtp.boxEnd - sdtp.boxStart
-            // sdtp is nested stbl>minf>mdia>trak>moov; every ancestor header precedes sdtp.boxStart (so its
-            // offset is unchanged in `out`), and each ancestor shrinks by the removed box's size.
-            func patchSize(at boxStart: Int, sub: Int) {
-                let old = (UInt32(out[boxStart]) << 24) | (UInt32(out[boxStart + 1]) << 16)
-                        | (UInt32(out[boxStart + 2]) << 8) | UInt32(out[boxStart + 3])
-                let new = old - UInt32(sub)
-                out[boxStart] = UInt8(new >> 24 & 0xFF); out[boxStart + 1] = UInt8(new >> 16 & 0xFF)
-                out[boxStart + 2] = UInt8(new >> 8 & 0xFF); out[boxStart + 3] = UInt8(new & 0xFF)
-            }
-            for ancestor in [stbl.boxStart, minf.boxStart, mdia.boxStart, trak.boxStart, moov.boxStart] {
-                patchSize(at: ancestor, sub: removed)
-            }
-            return out
+            return walk.spliceBytes(sdtp.start..<sdtp.end, with: [], ancestors: [stbl, minf, mdia, trak, moov])
         }
         return nil
     }

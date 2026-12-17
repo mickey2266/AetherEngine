@@ -389,7 +389,8 @@ struct Issue377HeldReaderTests {
     @Test("a held reader serves a long read on one request where the pushed reader needs several")
     func oneRequestForALongRead() async throws {
         let totalSize: Int64 = 256 * 1024 * 1024
-        let target = 64 * 1024 * 1024
+        // Past one range, so the pushed control has to ask again at least once.
+        let target = Int(AVIOReader.persistentRangeBytes) + 32 * 1024 * 1024
 
         let heldOrigin = try #require(ThrottledOriginServer(totalSize: totalSize))
         defer { heldOrigin.stop() }
