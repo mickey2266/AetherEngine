@@ -126,12 +126,14 @@ These cases take the libavcodec route even when the codec is on the whitelist:
 | Any FLAC in the raw `flac` container | CoreMedia ignores the `SEEKTABLE`, places a seek by an estimated byte rate, and stamps the requested time on the frame it reached, seconds early on real music (AE#946). FLAC in MP4 seeks exactly. |
 | `LoadOptions.preferredDecodePath = .software` | The host app asked for it. |
 
+**Atmos without a picture (AE#781).** The libavcodec host takes its producer from the same `SoftwareAudioProducerFactory` as the software video host. With `objectAudioRendering` on, a TrueHD Atmos or DTS:X track is rendered into the speaker bed (`SpatialAudioBridge` behind `SoftwareAPACProducer`) instead of being decoded to its 7.1 presentation, and an E-AC-3 JOC track in a container AVPlayer cannot open reaches the system's Atmos decoder. A Blu-ray audio rip in an `.mka` keeps its heights this way. With the option off nothing changes.
+
 `audioOnlyUsesAVPlayer` holds the whole decision. Transport calls (`play` / `pause` / `seek`) go to the active host. `stopInternal` tears it down, so the next load can hand over cleanly to the video path.
 
 ```
 audioOnly == true
    ├─ whitelisted codec and container, URL source, not .software ──► AVPlayer (AudioAVPlayerHost) ──► AVR / speakers
-   └─ otherwise ──► Demuxer ──► AudioDecoder ──► AVSampleBufferAudioRenderer ──► AVR / speakers
+   └─ otherwise ──► Demuxer ──► AudioDecoder, or the object bed (AE#781) ──► AVSampleBufferAudioRenderer ──► AVR / speakers
 ```
 
 (AVR: the AV receiver.) The AVPlayer audio host survives across tracks and does not pause when the app goes to the background. Now Playing for both audio hosts is under [Now Playing routes](architecture-native.md#now-playing-routes).
@@ -197,7 +199,7 @@ Routes the host app did not ask for:
 | `.remoteBypass` -> `.loopback` | #199: the same master's verdict is remembered once the ingest opened, so the next load skips the doomed mount entirely. At load time. |
 | (stays `.remoteBypass`) | AE#1221: the watchdog's last reroute opened a stream the ingest could not play (a demuxed audio rendition without audio). For 30 minutes, loads of that master stay native with the watchdog off. At load time. |
 | `.remoteBypass` -> `.loopback` | AE#268: the playlist plus the first segment's PMT identify a finite HEVC-in-MPEG-TS VOD. At load time. |
-| `.remoteBypass` -> `.software` | AE#990: a finite MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
+| `.remoteBypass` -> `.software` | AE#990 and AE#1249: a finite or growing `EVENT` MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
 | `.loopback` -> `.remoteBypass` | AE#154 / AE#246: an HLS playlist reached the loopback path, which cannot demux it. At load time. |
 
 Branch on `videoRoute` where host app behaviour differs per pipeline:
@@ -257,6 +259,7 @@ What stays the same: per-origin caps, FIFO ordering, pacing, cancellation drains
 
 - The task prefers `BlockingExecutor`, which runs its jobs on GCD's global queues. GCD adds a thread when one blocks.
 - Otherwise the task behaves like any detached task: it awaits, hops to the main actor, and can be cancelled.
+- **Below iOS / tvOS 18 and macOS 15 there is no task executor.** The task runs on the pool like a plain `Task.detached`, as every engine task did before this rule.
 - **Its priority is fixed when it is enqueued.** The job lands on the global queue of that QoS, and a caller that awaits it later does not raise it, unlike a plain `Task.detached`. So work a caller waits for gets the caller's priority. The software host's load waited 11.7 s on a `.utility` packet cache setup in a busy test run, and 4.4 s at `.userInitiated`.
 - `BlockingWorkTests` pins both halves, and a test fails the build if a `Task.detached` comes back into `Sources/AetherEngine`.
 
@@ -277,7 +280,7 @@ Bitmap subtitles (subtitles stored as images) are turned into text by OCR. Each 
 
 | Package | License | Purpose |
 | --- | --- | --- |
-| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
+| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), bwdecomb_videotoolbox (the `deinterlaceDecomb` opt-in, since FFmpegBuild 4.1.0), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
 | [LibDovi](https://github.com/superuser404notfound/LibDovi) | MIT / Apache-2.0 | libdovi (the `dolby_vision` crate's C API) for live Dolby Vision Profile 7 to single-layer 8.1 RPU conversion (`dovi_convert_rpu_with_mode`, mode 2), so the Apple TV engages real DV on dual-layer UHD-BD remuxes instead of plain HDR10. The software FEL path uses the same library to read the reshaping and NLQ parameters for the Metal composer and to produce the per-frame 8.1 RPU it attaches as display metadata. The native FEL curve fold writes its polynomial mapping back with `dovi_rpu_set_polynomial_mapping`. Prebuilt xcframework, no Rust at the consumer's build time. |
 | [SMBClient](https://github.com/kishikawakatsumi/SMBClient) | MIT | Pure-Swift SMB2 client over `NWConnection`, used only by the opt-in `AetherEngineSMB` product (never linked by the core engine). NTLMv2 / guest, SMB 2.0.2 / 2.1. Replaced AMSMB2/libsmb2, which `EPERM`s on tvOS / iOS. |
 | [dav1d](https://code.videolan.org/videolan/dav1d) film grain synthesis, ported | BSD-2-Clause | `AV1FilmGrain.swift` (`AV1FilmGrainTables`) and `AV1FilmGrainShaderSource.swift` port dav1d's grain synthesis (`filmgrain_tmpl.c`, `fg_apply_tmpl.c`) to the CPU tables and the Metal pass of `GPUFrameConverter`, so the GPU route's picture matches dav1d's sample for sample. dav1d's notice is kept in both files. |

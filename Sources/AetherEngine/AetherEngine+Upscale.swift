@@ -1,8 +1,4 @@
 import Foundation
-#if !targetEnvironment(simulator)
-import Metal
-import MetalFX
-#endif
 import AetherLibavformat
 import AetherLibavutil
 
@@ -16,7 +12,7 @@ extension AetherEngine {
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
         wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, outputFrameRate: Double? = nil
     ) -> UpscaleRouteDecision {
-        // Spares the off case the Metal device and the display read below.
+        // Spares the off case the display read below.
         guard options.upscalesLowResolutionVideo || options.upscalesFullHDVideo else { return .notTaken(.preferenceOff) }
 
         var source = SourceGeometry(width: 0, height: 0, sarNum: 0, sarDen: 0)
@@ -39,16 +35,16 @@ extension AetherEngine {
         }
 
         var osSupportsStage = false
-        var metalFXSupported = false
+        #if targetEnvironment(simulator)
+        let buildsAutomaticStage = false
+        #else
+        let buildsAutomaticStage = true
+        #endif
         var mlScaleFactors: (Int, Int) -> [Float] = { _, _ in [] }
         if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
             osSupportsStage = true
             // The stage is not built for the simulator, which therefore counts as a device without it.
             #if !targetEnvironment(simulator)
-            if #available(tvOS 27.2, *) {
-                metalFXSupported = MTLCreateSystemDefaultDevice().map { MTLFXSpatialScalerDescriptor.supportsDevice($0) }
-                    ?? false
-            }
             mlScaleFactors = FrameUpscaler.mlScaleFactors
             #endif
         }
@@ -56,23 +52,32 @@ extension AetherEngine {
         sourceUpscaleFrameRate = frameRate
         let display = DisplayPixelSize.current() ?? .zero
         func decide(_ scaler: UpscaleScaler, preference: Bool = options.upscalesLowResolutionVideo,
-                    fullHD: Bool = options.upscalesFullHDVideo) -> UpscaleRouteDecision {
+                    fullHD: Bool = options.upscalesFullHDVideo,
+                    ewa: EWALanczosSettings? = options.ewaLanczos) -> UpscaleRouteDecision {
             UpscaleRouteDecision.decide(
-                preference: preference, osSupportsStage: osSupportsStage, metalFXSupported: metalFXSupported,
+                preference: preference, osSupportsStage: osSupportsStage, buildsAutomaticStage: buildsAutomaticStage,
                 source: source, isSDR: isSDR, isDolbyVision: dvProfile != nil, isEightBit420: isEightBit420,
                 display: display,
                 wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
                 mlScaleFactors: mlScaleFactors, scaler: scaler, isTenBit420: isTenBit420, fullHD: fullHD,
-                stageFailedEarlier: { UpscaleFailureMemory.contains($0, frameRate: frameRate) })
+                ewa: ewa, stageFailedEarlier: { UpscaleFailureMemory.contains($0, frameRate: frameRate) })
         }
-        let decision = decide(options.upscaleScaler)
+        var decision = decide(options.upscaleScaler)
+        // EWA that overran here before starts on the separable Lanczos-3, as its overrun falls back to.
+        if let plan = decision.plan, let settings = plan.ewa,
+           let overrun = EWACostMemory.overrun(covering: plan, settings: settings,
+                                               frameInterval: frameRate.map { 1 / $0 }) {
+            EngineLog.emit(String(format: "[Upscale] EWA Lanczos overran on this device earlier (%.1f ms at %.1f ms), "
+                                  + "using Lanczos", overrun.meanMs, overrun.frameInterval * 1000), category: .engine)
+            decision = decide(options.upscaleScaler, ewa: nil)
+        }
         // AE#1039: line art that overran here before starts on the rung it fell back to.
         if let plan = decision.plan, plan.scaler == .lineArt,
            let overrun = LineArtCostMemory.overrun(covering: plan, frameInterval: frameRate.map { 1 / $0 }, rung: .upscale) {
             // The fallback's own scaler, decided as if asked for: a 1080p source falls to Lanczos.
             let next = UpscaleRouteDecision.lineArtFallback(for: plan, eightBit: isEightBit420,
                                                             mlScaleFactors: mlScaleFactors)?.scaler
-            let fallback = next.map { decide($0, preference: true, fullHD: false) } ?? .notTaken(.stageFailedEarlier)
+            let fallback = next.map { decide($0, preference: true, fullHD: false, ewa: nil) } ?? .notTaken(.stageFailedEarlier)
             EngineLog.emit(String(format: "[Upscale] line art overran on this device earlier (%.1f ms at %.1f ms), %@",
                                   overrun.meanMs, overrun.frameInterval * 1000,
                                   fallback.plan.map { $0.scaler == .lanczos ? "using Lanczos" : "using the automatic scaler" }
@@ -99,6 +104,11 @@ extension AetherEngine {
                     self.activeUpscale = UpscaleStatus.afterFirstFrame(
                         framePlan, degraded: degraded, current: self.activeUpscale)
                 case let .degraded(framePlan, reason: _, stats: _):
+                    // EWA that fell back stays separable for the session: a later host (an audio switch, a
+                    // rebind) builds from `sourceUpscalePlan` and would start EWA, and overrun, again.
+                    if framePlan.scaler == .lanczos, framePlan.ewa == nil, self.sourceUpscalePlan?.ewa != nil {
+                        self.sourceUpscalePlan?.ewa = nil
+                    }
                     self.activeUpscale = UpscaleStatus.afterFirstFrame(
                         framePlan, degraded: true, current: self.activeUpscale)
                 case let .disabled(reason: reason, stats: _):
@@ -138,6 +148,17 @@ extension AetherEngine {
         softwareOnlyForUpscale: Bool, isCustomSource: Bool, isLive: Bool
     ) -> Bool {
         softwareOnlyForUpscale && !isCustomSource && !isLive
+    }
+
+    /// Whether the software host decodes H.264 and HEVC through VideoToolbox (Sodalite#276). The host's
+    /// option asks for it, and so does a session that only the upscaler or the picture processing moved
+    /// off the native path: natively VideoToolbox would have decoded it, so the hwaccel costs no extra
+    /// hardware session there, and the CPU stays free for the stage. Measured on an A15 Apple TV with
+    /// 1080p25 H.264 under Lanczos: 72% of a core on libavcodec, 17% through VideoToolbox.
+    nonisolated static func softwarePathPrefersVideoToolbox(
+        option: Bool, softwareOnlyForUpscale: Bool, softwareOnlyForVideoProcessing: Bool
+    ) -> Bool {
+        option || softwareOnlyForUpscale || softwareOnlyForVideoProcessing
     }
 
     /// Runs the owed return once no load is in flight and the session is playing or paused; called again

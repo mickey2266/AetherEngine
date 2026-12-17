@@ -2,6 +2,7 @@
 #if TrueHDObjectAudio || DTSXObjectAudio
 import Foundation
 import CoreMedia
+import os
 import AetherLibavcodec
 import AetherLibavutil
 
@@ -30,12 +31,14 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         case codecparAllocFailed
         case unsupportedSampleRate(Int)
         case binauralUnavailable
+        case shapingUnavailable
 
         var description: String {
             switch self {
             case .codecparAllocFailed: return "SpatialAudioBridge: avcodec_parameters_alloc failed"
             case .unsupportedSampleRate(let r): return "SpatialAudioBridge: object audio at \(r) Hz (48 kHz only)"
             case .binauralUnavailable: return "SpatialAudioBridge: the spatial mixer refused the bed for binaural"
+            case .shapingUnavailable: return "SpatialAudioBridge: the shaping filter graph could not be built for the bed"
             }
         }
     }
@@ -44,6 +47,8 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
     let format: SpatialBedFormat
     /// The bed leaves as binaural stereo PCM (`BinauralBedSink`) instead of in its own layout.
     let binaural: Bool
+    /// The bed is shaped at its full width before it is encoded (`ShapedBedSink`).
+    let shapesBed: Bool
     private(set) var encoderCodecpar: UnsafeMutablePointer<AVCodecParameters>?
     let encoderTimeBase = AVRational(num: 1, den: Int32(SpatialAudioBridge.sampleRate))
     let soundSampleEntryOverride: Data?
@@ -66,6 +71,41 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
     private var levelMeter: BedLevelMeter
     /// Keeps the bed under full scale, since the encoder carries anything over it on (see `PeakLimiter`).
     private var limiter: PeakLimiter
+
+    /// Sodalite#242: a track's loudness correction on the rendered bed, for the audio-only host. Runs
+    /// ahead of `limiter`, whose ceiling it already holds, so the limiter has nothing left to do. The
+    /// processor looks 5 ms ahead and delays the bed by as much, which only an audio-only session can
+    /// afford, so the video hosts never set a gain.
+    private let normalization = NormalizationGainStage()
+
+    var normalizationGainDB: Double? {
+        get { normalization.gainDB }
+        set { normalization.gainDB = newValue }
+    }
+
+    var normalizationStatistics: NormalizationGainProcessor.Statistics? { normalization.statistics }
+
+    /// Caller holds `opLock`. Built on first use once a gain was set; a cleared gain keeps the
+    /// processor at 0 dB, as on the PCM decode.
+    private func normalizationProcessor(channels: Int) -> NormalizationGainProcessor? {
+        normalization.processor(sampleRate: Double(Self.sampleRate), channels: channels, rebuildOnFormatChange: false)
+    }
+
+    /// Caller holds `opLock`. At the end of the source the processor still holds its last 5 ms in the
+    /// delay line; silence behind them pushes them out, as `AudioDecoder.drain` does for the PCM decode.
+    private func padNormalizationTail() {
+        guard encoderStartFrame != nil,
+              let lookahead = normalization.currentProcessor?.lookaheadFrames, lookahead > 0 else { return }
+        output.ensureCapacity(pendingFrames + lookahead, keeping: pendingFrames)
+        for plane in output.planes { (plane + pendingFrames).update(repeating: 0, count: lookahead) }
+        pendingFrames += lookahead
+    }
+
+    /// Caller holds `opLock`. The delay line holds audio from before the seek; the next chunk builds
+    /// a fresh one.
+    private func resetNormalization() {
+        normalization.reset()
+    }
 
     /// Rendered bed awaiting the encoder. TrueHD decodes one 40-frame access unit per block, 1200
     /// a second; feeding the converter that often costs more in call overhead than the encode, so
@@ -140,7 +180,8 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         decoder: ObjectAudioDecoding,
         format requestedFormat: SpatialBedFormat = .apac,
         bitRate: Int? = nil,
-        binaural: Bool = false
+        binaural: Bool = false,
+        shaping: AudioShaping? = nil
     ) throws {
         // Binaural is two channels of PCM whatever the route: APAC would have to carry a bed.
         let format: SpatialBedFormat = binaural ? .lpcm : requestedFormat
@@ -152,6 +193,7 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         levelMeter = BedLevelMeter(layout: layout, sampleRate: Self.sampleRate)
         limiter = PeakLimiter(sampleRate: Self.sampleRate)
         let rate: Int
+        let baseSink: SpatialBedSink
         let codecpar: UnsafeMutablePointer<AVCodecParameters>?
         switch format {
         case .apac:
@@ -159,7 +201,7 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
             let encoder = try APACEncoder(layout: layout, sampleRate: Double(Self.sampleRate), bitRate: rate)
             let pipeline = APACEncodePipeline(
                 encoder: encoder, channels: layout.channelCount, bufferFrames: Self.encodeChunkFrames * 4)
-            sink = pipeline
+            baseSink = pipeline
             packetFormatDescription = encoder.formatDescription
             soundSampleEntryOverride = APACSampleEntry.sampleEntry(
                 magicCookie: encoder.magicCookie, sampleRate: Self.sampleRate)
@@ -172,14 +214,14 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
                   let description = PCMBedPacker.stereoFormatDescription(sampleRate: Self.sampleRate) else {
                 throw BridgeError.binauralUnavailable
             }
-            sink = binauralSink
+            baseSink = binauralSink
             packetFormatDescription = description
             soundSampleEntryOverride = nil
             hlsCodecs = Self.pcmHLSCodecs
             codecpar = PCMBedPacker.makeCodecpar(speakers: [.left, .right], sampleRate: Self.sampleRate)
         case .lpcm:
             rate = layout.channelCount * PCMBedPacker.bytesPerSample * 8 * Self.sampleRate
-            sink = PCMBedPacker(channels: layout.channelCount, bufferFrames: Self.encodeChunkFrames * 4)
+            baseSink = PCMBedPacker(channels: layout.channelCount, bufferFrames: Self.encodeChunkFrames * 4)
             guard let description = PCMBedPacker.formatDescription(layout: layout, sampleRate: Self.sampleRate) else {
                 throw BridgeError.codecparAllocFailed
             }
@@ -188,6 +230,19 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
             hlsCodecs = Self.pcmHLSCodecs
             codecpar = PCMBedPacker.makeCodecpar(layout: layout, sampleRate: Self.sampleRate)
         }
+        // Binaural takes the channel bridge's shaping path; a bed in its own layout is shaped here.
+        if !binaural, let shaping, shaping.shapesBedInPlace,
+           let shaper = BedShaper(shaping: shaping, speakers: layout.speakers, sampleRate: Self.sampleRate) {
+            sink = ShapedBedSink(inner: baseSink, shaper: shaper, bufferFrames: Self.encodeChunkFrames * 4)
+            shapesBed = true
+        } else if !binaural, let shaping, shaping.shapesBedInPlace {
+            // Unshaped Atmos would ignore night mode; the caller's channel bridge honours it.
+            baseSink.close()
+            throw BridgeError.shapingUnavailable
+        } else {
+            sink = baseSink
+            shapesBed = false
+        }
         peakOutputBitRate = Int64(rate)
         encoderLeadingFrames = sink.leadingFrames
         output = sink.takeInitialBuffer()
@@ -195,7 +250,8 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         encoderCodecpar = cp
         EngineLog.emit(
             "[SpatialAudioBridge] init: layout=\(layout.rawValue) format=\(format.rawValue)"
-            + (binaural ? " binaural stereo" : "") + " "
+            + (binaural ? " binaural stereo" : "")
+            + (shapesBed ? " AE#923 shaped (\(shaping?.summary ?? ""))" : "") + " "
             + "bitRate=\(rate / 1000) kbps codecs=\(hlsCodecs) priming=\(encoderLeadingFrames) frames",
             category: .session
         )
@@ -349,6 +405,7 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         // Audio the decoder held back for metadata that never came plays as it is.
         renderHeldBlocks(into: &results)
         drainSplitter()
+        padNormalizationTail()
         encodePending()
         logLevels(levelMeter.restart())
         let finished = sink.finish()
@@ -368,6 +425,7 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         splitter?.reset()
         sink.reset()
         limiter.reset()
+        resetNormalization()
         logLevels(levelMeter.restart())
         pendingFrames = 0
         originFrame = nil
@@ -559,6 +617,7 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         let frames = pendingFrames
         pendingFrames = 0
         guard let start = encoderStartFrame else { return }
+        normalizationProcessor(channels: output.planes.count)?.process(planes: output.planes, frames: frames)
         limiter.process(output.planes, frameCount: frames)
         let position = start + encoderFramesIn
         // Where this chunk plays, for the level line: the anchor is a source PTS in 48 kHz frames.

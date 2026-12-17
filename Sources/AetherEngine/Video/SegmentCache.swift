@@ -47,6 +47,9 @@ final class SegmentCache: @unchecked Sendable {
     private let onResidentSetChanged: (@Sendable () -> Void)?
 
     private let forwardWindow: Int
+    /// `PrefetchDiskBudget.minAheadSegments`, in this session's segments: a finer VOD cut
+    /// (`LoadOptions.vodSegmentDuration`) needs more of them for the same seconds.
+    private let minAheadSegments: Int
     /// 20 covers Continuous-Audio handover refetches (~7-10 segments backward); smaller values
     /// cascaded into restart chains that reset the FLAC bridge PTS and caused audible glitches.
     private let backwardWindow: Int
@@ -60,6 +63,8 @@ final class SegmentCache: @unchecked Sendable {
     let hardDiskLimitBytes: Int?
     let freeDiskReserveBytes: Int
     private var stagingReservations: [URL: Int] = [:]
+    /// Running sum of `stagingReservations.values` so admission checks stay O(1).
+    private var stagingReservedTotalBytes: Int = 0
     private var hardDiskWaiters = 0
     private var hardDiskRejectedWrites = 0
     private let nativeLiveDVRPolicy: LiveDVRRetentionPolicy?
@@ -84,9 +89,28 @@ final class SegmentCache: @unchecked Sendable {
     /// adoption below the 64 highest at once, so after a backward seek each reader read as abandoned.
     private var sealedFromStaging: [URL: Int] = [:]
     private var sealedStagingOrder: [URL] = []
+    /// Bumped whenever a staging file grows, is sealed or is abandoned, so a progressive reader
+    /// sleeps until something changed instead of polling the file (`waitForStagingProgress`).
+    private var stagingProgress: UInt64 = 0
+    /// Progressive readers parked in `waitForStagingProgress`. Muxer writes broadcast only while one
+    /// waits, so a producer with no reader behind it pays a lock and nothing more.
+    private var stagingProgressWaiters = 0
 
     /// Pinned in RAM (~3.5 KB); AVPlayer fetches exactly once per session; never evicted.
-    private var initSegment: Data?
+    private var initSegment: Data? {
+        didSet { if initSegment != oldValue { initGeneration = Self.nextInitGeneration() } }
+    }
+    /// Names the bytes in `initSegment`: a new number whenever they change, never reused in this
+    /// process. A scrub still keys its decoder on it instead of on the bytes themselves.
+    private var initGeneration: UInt64 = 0
+    private nonisolated(unsafe) static var lastInitGeneration: UInt64 = 0
+    private static let initGenerationLock = NSLock()
+    private static func nextInitGeneration() -> UInt64 {
+        initGenerationLock.withLock {
+            lastInitGeneration &+= 1
+            return lastInitGeneration
+        }
+    }
     /// AE#1095: `initSegment` came from a parked session; the producer's first own init is checked against it.
     private var adoptedParkedInit = false
 
@@ -119,6 +143,9 @@ final class SegmentCache: @unchecked Sendable {
     private var diskAdmissionMissTarget: Int?
 
     let sessionDir: URL
+    /// Precomputed path prefixes for O(1) sessionDir containment checks without per-write URL standardization.
+    private let rawSessionDirPrefix: String
+    private let standardizedSessionDirPath: String
 
     /// AE#451: the `SessionDirectoryLiveness` marker held for as long as this cache lives. -1 means
     /// unheld (open or flock failed); such a session is swept by age like before AE#451.
@@ -181,9 +208,13 @@ final class SegmentCache: @unchecked Sendable {
         }
     }
 
-    /// A write that failed because the volume is full: `NSFileWriteOutOfSpaceError` from Foundation,
-    /// `ENOSPC` from POSIX, or either one underneath a wrapping error.
+    /// A write that failed because the volume is full: `NSFileWriteOutOfSpaceError` from
+    /// Foundation, `ENOSPC` from POSIX, `MP4SegmentMuxer.MuxerError.openStagingFileFailed`,
+    /// or any of them underneath a wrapping error.
     static func isOutOfSpace(_ error: Error) -> Bool {
+        if case MP4SegmentMuxer.MuxerError.openStagingFileFailed(let code) = error {
+            return code == ENOSPC
+        }
         let ns = error as NSError
         if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError { return true }
         if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOSPC) { return true }
@@ -195,6 +226,7 @@ final class SegmentCache: @unchecked Sendable {
     init(
         forwardWindow: Int = 10,
         backwardWindow: Int = SegmentCache.defaultBackwardWindow,
+        minAheadSegments: Int = PrefetchDiskBudget.minAheadSegments,
         retentionBudgetBytes: Int = 0,
         hardDiskLimitBytes: Int? = nil,
         freeDiskReserveBytes: Int = 0,
@@ -207,6 +239,7 @@ final class SegmentCache: @unchecked Sendable {
     ) {
         self.forwardWindow = forwardWindow
         self.backwardWindow = backwardWindow
+        self.minAheadSegments = minAheadSegments
         self.retentionBudgetBytes = retentionBudgetBytes
         self.hardDiskLimitBytes = hardDiskLimitBytes.map { max(1, $0) }
         self.freeDiskReserveBytes = max(0, freeDiskReserveBytes)
@@ -219,6 +252,9 @@ final class SegmentCache: @unchecked Sendable {
         // aether-segments/ prefix lets sweepStaleSessionDirs() find sibling dirs from crashed sessions.
         let baseDir = baseDirectory ?? Self.defaultBaseDirectory
         self.sessionDir = baseDir.appendingPathComponent(sessionID, isDirectory: true)
+        let rawPath = self.sessionDir.path
+        self.rawSessionDirPrefix = rawPath.hasSuffix("/") ? rawPath : (rawPath + "/")
+        self.standardizedSessionDirPath = self.sessionDir.standardizedFileURL.path
         do {
             try FileManager.default.createDirectory(at: sessionDir,
                                                     withIntermediateDirectories: true,
@@ -396,7 +432,7 @@ final class SegmentCache: @unchecked Sendable {
             }
         }
         condition.lock()
-        stagingReservations.removeValue(forKey: fileURL)
+        removeStagingReservationLocked(for: fileURL)
         // store racing close() must not resurrect bookkeeping; entry would point into deleted sessionDir.
         guard !closed else {
             condition.unlock()
@@ -464,8 +500,11 @@ final class SegmentCache: @unchecked Sendable {
         condition.lock()
         // Sealed or not, this staging file is no longer being written; a failed rename deleted it, so
         // its reservation goes too, and the muxer no longer remembers the path (audit SEG-204).
-        stagingReservations.removeValue(forKey: stagingPath)
-        if inProgress[index] == stagingPath { inProgress.removeValue(forKey: index) }
+        removeStagingReservationLocked(for: stagingPath)
+        if inProgress[index] == stagingPath {
+            inProgress.removeValue(forKey: index)
+            stagingProgress &+= 1
+        }
         if renameOK {
             if sealedFromStaging.updateValue(byteCount, forKey: stagingPath) == nil {
                 sealedStagingOrder.append(stagingPath)
@@ -653,7 +692,7 @@ final class SegmentCache: @unchecked Sendable {
         initSegment = nil
         initVersions.removeAll(keepingCapacity: false)
         inProgress.removeAll(keepingCapacity: false)
-        stagingReservations.removeAll(keepingCapacity: false)
+        clearStagingReservationsLocked()
         sealedFromStaging.removeAll(keepingCapacity: false)
         sealedStagingOrder.removeAll(keepingCapacity: false)
         _totalBytes = 0
@@ -737,17 +776,69 @@ final class SegmentCache: @unchecked Sendable {
         volumeProbeLock.unlock()
     }
 
+    /// Fast-path check for free volume reserve while `condition` is held: never performs filesystem
+    /// I/O. Returns true iff a fresh cached volume probe has room for `freeDiskReserveBytes + bytes`
+    /// and deducts `bytes` from the cached headroom; returns false to fall back to the unlocked probe.
+    private func tryAdmitCachedFreeVolume(bytes: Int) -> Bool {
+        guard reusesVolumeCapacity else { return false }
+        let (required, overflow) = Int64(freeDiskReserveBytes).addingReportingOverflow(Int64(bytes))
+        guard !overflow else { return false }
+        let now = DispatchTime.now()
+        volumeProbeLock.lock()
+        defer { volumeProbeLock.unlock() }
+        guard var probe = volumeProbe,
+              Double(now.uptimeNanoseconds &- probe.at.uptimeNanoseconds) / 1e9 < Self.volumeCapacityReuseSeconds
+        else { return false }
+        let availableBeforeWrite = probe.free - probe.admittedSince
+        guard availableBeforeWrite >= required else { return false }
+        probe.admittedSince += Int64(bytes)
+        volumeProbe = probe
+        return true
+    }
+
+    /// Fast containment check that avoids per-write `standardizedFileURL` allocations on the normal
+    /// staging path while falling back to canonical path comparison for symlinks or foreign paths.
+    private func isPathDirectlyInSessionDir(_ path: URL) -> Bool {
+        let rawPath = path.path
+        if rawPath.hasPrefix(rawSessionDirPrefix) {
+            let remainder = rawPath.dropFirst(rawSessionDirPrefix.count)
+            if !remainder.isEmpty && !remainder.contains("/") && remainder != "." && remainder != ".." {
+                return true
+            }
+        }
+        return path.deletingLastPathComponent().standardizedFileURL.path == standardizedSessionDirPath
+    }
+
+    /// Must be called with condition held.
+    private func addStagingReservationLocked(_ bytes: Int, for path: URL) {
+        stagingReservations[path, default: 0] += bytes
+        stagingReservedTotalBytes += bytes
+    }
+
+    /// Must be called with condition held.
+    private func removeStagingReservationLocked(for path: URL) {
+        if let removed = stagingReservations.removeValue(forKey: path) {
+            stagingReservedTotalBytes -= removed
+        }
+    }
+
+    /// Must be called with condition held.
+    private func clearStagingReservationsLocked() {
+        stagingReservations.removeAll(keepingCapacity: false)
+        stagingReservedTotalBytes = 0
+    }
+
     func stagingWriteAdmission(path: URL, bytes: Int, waitForConsumer: Bool = false,
                                shouldStop: () -> Bool = { false }) -> SegmentWriteAdmission {
         guard !shouldStop() else { return .cancelled }
         guard hardDiskLimitBytes != nil || freeDiskReserveBytes > 0 else { return .admitted }
-        guard bytes >= 0, path.deletingLastPathComponent().standardizedFileURL == sessionDir.standardizedFileURL
+        guard bytes >= 0, isPathDirectlyInSessionDir(path)
         else { return .invalidRequest }
         let limit = hardDiskLimitBytes ?? Int.max
         while !shouldStop() {
             condition.lock()
             guard !closed else { condition.unlock(); return .cancelled }
-            let staged = stagingReservations.values.reduce(0, +)
+            let staged = stagingReservedTotalBytes
             let own = stagingReservations[path] ?? 0
             guard bytes <= limit, own <= limit - bytes else {
                 hardDiskRejectedWrites += 1
@@ -757,6 +848,13 @@ final class SegmentCache: @unchecked Sendable {
             let need = max(0, _totalBytes + staged - (limit - bytes))
             let doomed = evictHardDiskHistoryLocked(bytesNeeded: need)
             let hasRoom = _totalBytes + staged <= limit - bytes
+            if hasRoom && (freeDiskReserveBytes == 0 || tryAdmitCachedFreeVolume(bytes: bytes)) {
+                addStagingReservationLocked(bytes, for: path)
+                condition.unlock()
+                for url in doomed { try? FileManager.default.removeItem(at: url) }
+                if !doomed.isEmpty { onResidentSetChanged?() }
+                return .admitted
+            }
             condition.unlock()
             for url in doomed { try? FileManager.default.removeItem(at: url) }
             if !doomed.isEmpty { onResidentSetChanged?() }
@@ -780,9 +878,9 @@ final class SegmentCache: @unchecked Sendable {
                     }
                 }
                 condition.lock()
-                let stillFits = !closed && _totalBytes + stagingReservations.values.reduce(0, +) <= limit - bytes
+                let stillFits = !closed && _totalBytes + stagingReservedTotalBytes <= limit - bytes
                 if stillFits {
-                    stagingReservations[path, default: 0] += bytes
+                    addStagingReservationLocked(bytes, for: path)
                     condition.unlock()
                     return .admitted
                 }
@@ -811,7 +909,7 @@ final class SegmentCache: @unchecked Sendable {
 
     func discardStagingReservation(path: URL) {
         condition.lock()
-        stagingReservations.removeValue(forKey: path)
+        removeStagingReservationLocked(for: path)
         condition.broadcast()
         condition.unlock()
     }
@@ -822,7 +920,7 @@ final class SegmentCache: @unchecked Sendable {
     private func evictHardDiskHistoryLocked(bytesNeeded: Int) -> [URL] {
         guard bytesNeeded > 0 else { return [] }
         let lower = max(0, min(currentTargetIndex, fetchFront))
-        let upper = max(currentTargetIndex, fetchFront) + max(forwardWindow, PrefetchDiskBudget.minAheadSegments)
+        let upper = max(currentTargetIndex, fetchFront) + max(forwardWindow, minAheadSegments)
         let history = entries.keys.filter { $0 < lower || $0 > upper }.sorted {
             abs($0 - currentTargetIndex) > abs($1 - currentTargetIndex)
         }
@@ -997,8 +1095,45 @@ final class SegmentCache: @unchecked Sendable {
     /// partial bytes are never adopted. A reader draining it learns that on its next poll.
     func abandonInProgress(index: Int) {
         condition.lock()
-        if inProgress.removeValue(forKey: index) != nil { condition.broadcast() }
+        if inProgress.removeValue(forKey: index) != nil {
+            stagingProgress &+= 1
+            condition.broadcast()
+        }
         condition.unlock()
+    }
+
+    /// The muxer wrote fragment bytes to a staging file. Wakes a progressive reader at once rather
+    /// than at its next poll.
+    func noteStagingGrew() {
+        condition.lock()
+        stagingProgress &+= 1
+        if stagingProgressWaiters > 0 { condition.broadcast() }
+        condition.unlock()
+    }
+
+    /// Taken before a progressive reader looks at its file; `waitForStagingProgress` returns at once
+    /// when anything happened since.
+    func stagingProgressMark() -> UInt64 {
+        condition.lock(); defer { condition.unlock() }
+        return stagingProgress
+    }
+
+    /// A progressive reader is parked in `waitForStagingProgress` right now.
+    var hasParkedProgressiveReader: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return stagingProgressWaiters > 0
+    }
+
+    /// Parks a progressive reader until a staging file grows, is sealed or abandoned, the cache
+    /// closes, or `timeout` passes. The timeout is the fallback for a writer that never reports
+    /// (a test writing the file directly), so it is a poll at worst.
+    func waitForStagingProgress(after mark: UInt64, timeout: TimeInterval) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard stagingProgress == mark, !closed else { return }
+        stagingProgressWaiters += 1
+        defer { stagingProgressWaiters -= 1 }
+        _ = condition.wait(until: Date().addingTimeInterval(timeout))
     }
 
     enum InProgressState: Equatable {
@@ -1060,6 +1195,13 @@ final class SegmentCache: @unchecked Sendable {
             return nil
         }
         return data
+    }
+
+    /// The init now, without waiting, and the generation that names it.
+    func peekInitWithGeneration() -> (data: Data, generation: UInt64)? {
+        condition.lock()
+        defer { condition.unlock() }
+        return initSegment.map { ($0, initGeneration) }
     }
 
     func fetchInit(timeout: TimeInterval = 15.0) -> Data? {
@@ -1188,7 +1330,7 @@ final class SegmentCache: @unchecked Sendable {
             cleanupResult: _lastCleanupResult,
             lastFailure: _lastFailure,
             hardLimitBytes: hardDiskLimitBytes,
-            stagingBytes: stagingReservations.values.reduce(0, +),
+            stagingBytes: stagingReservedTotalBytes,
             freeDiskReserveBytes: freeDiskReserveBytes,
             rejectedDiskWrites: hardDiskRejectedWrites,
             diskAdmissionWaiting: hardDiskWaiters > 0
@@ -1395,14 +1537,15 @@ final class SegmentCache: @unchecked Sendable {
     ///
     /// A segment written on another axis, or one that opened its epoch (a gate that opened below its
     /// boundary and dropped the leading pictures before its keyframe), is not what this producer
-    /// would write there. Neither is a segment of unknown lineage.
+    /// would write there. Neither is a segment whose frame-grid slot a restart may pick differently
+    /// (AE#1273), nor one of unknown lineage.
     func keepableResidentRun(from index: Int, axis: SegmentLineage.Axis,
                              through limit: Int = .max) -> KeepableRun? {
         condition.lock()
         defer { condition.unlock() }
         func qualifies(_ k: Int) -> Bool {
             guard let lineage = lineages[k] else { return false }
-            return !lineage.opensEpoch && lineage.axis == axis
+            return !lineage.opensEpoch && !lineage.gridContested && lineage.axis == axis
         }
         guard entries[index] != nil, qualifies(index) else { return nil }
         var k = index + 1
@@ -1506,7 +1649,8 @@ final class SegmentCache: @unchecked Sendable {
         PrefetchDiskBudget.shouldPark(forwardBytes: currentForwardBytes(),
                                       budgetBytes: budgetBytes,
                                       head: head,
-                                      consumerTarget: currentTargetIndex)
+                                      consumerTarget: currentTargetIndex,
+                                      minAheadSegments: minAheadSegments)
     }
 
     /// Must be called with condition held.
@@ -1699,12 +1843,21 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
     private let fd: Int32
     private weak var cache: SegmentCache?
     private(set) var offset: Int64 = 0
+    /// One buffer for every chunk this reader hands out, instead of a fresh `Data` per chunk.
+    private var scratch: UnsafeMutableRawBufferPointer?
 
     enum Next: Equatable {
+        /// Valid until the next call to `next`: the bytes live in the reader's reused buffer.
         case bytes(Data)
         case finished
         case abandoned
+        /// `isCancelled` said the client is gone; nothing more is worth reading.
+        case cancelled
     }
+
+    /// How long a reader sleeps when nothing woke it. The producer reports every write
+    /// (`SegmentCache.noteStagingGrew`), so this only bounds a writer that does not.
+    static let fallbackWaitSeconds: TimeInterval = 0.25
 
     init?(cache: SegmentCache, index: Int, stagingPath: URL) {
         let fd = open(stagingPath.path, O_RDONLY)
@@ -1715,25 +1868,34 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
         self.stagingPath = stagingPath
     }
 
-    deinit { close(fd) }
+    deinit {
+        close(fd)
+        scratch?.deallocate()
+    }
 
     /// The next bytes past `offset`, waiting for the producer to write them. `.finished` once the
     /// sealed segment is read to its end; `.abandoned` when the producer gave it up, or wrote nothing
-    /// for `idleTimeout` (a wedged producer must not hold a connection forever).
-    func next(maxBytes: Int = 256 * 1024, pollInterval: TimeInterval = 0.02,
-              idleTimeout: TimeInterval = 60) -> Next {
+    /// for `idleTimeout` (a wedged producer must not hold a connection forever); `.cancelled` when
+    /// `isCancelled` turns true while it waits (the server passes "the client closed its socket").
+    ///
+    /// Between looks it sleeps on the cache until a staging file changes, at most `pollInterval`.
+    /// It used to sleep 20 ms and `fstat` again, 50 times a second for as long as a fragment took.
+    func next(maxBytes: Int = 256 * 1024, pollInterval: TimeInterval = ProgressiveSegmentReader.fallbackWaitSeconds,
+              idleTimeout: TimeInterval = 60,
+              isCancelled: (() -> Bool)? = nil) -> Next {
         let deadline = Date().addingTimeInterval(idleTimeout)
         while true {
+            // Taken before the look, so a write that lands after it ends the wait below at once.
+            let mark = cache?.stagingProgressMark() ?? 0
             var st = stat()
             let statOK = fstat(fd, &st) == 0
             if statOK, st.st_size > offset {
                 let count = Int(min(Int64(maxBytes), st.st_size - offset))
-                var data = Data(count: count)
-                let read = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
+                let buffer = scratchBuffer(capacity: maxBytes)
+                let read = pread(fd, buffer.baseAddress, count, off_t(offset))
                 if read > 0 {
-                    if read < count { data.removeSubrange(read ..< count) }
                     offset += Int64(read)
-                    return .bytes(data)
+                    return .bytes(Data(bytesNoCopy: buffer.baseAddress!, count: read, deallocator: .none))
                 }
             }
             switch cache?.inProgressState(index: index, stagingPath: stagingPath) ?? .abandoned {
@@ -1757,9 +1919,23 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
                 }
                 return .abandoned
             }
-            if Date() >= deadline { return .abandoned }
-            Thread.sleep(forTimeInterval: pollInterval)
+            if isCancelled?() == true { return .cancelled }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { return .abandoned }
+            if let cache {
+                cache.waitForStagingProgress(after: mark, timeout: min(pollInterval, remaining))
+            } else {
+                Thread.sleep(forTimeInterval: min(pollInterval, remaining))
+            }
         }
+    }
+
+    private func scratchBuffer(capacity: Int) -> UnsafeMutableRawBufferPointer {
+        if let scratch, scratch.count >= capacity { return scratch }
+        scratch?.deallocate()
+        let fresh = UnsafeMutableRawBufferPointer.allocate(byteCount: max(1, capacity), alignment: 16)
+        scratch = fresh
+        return fresh
     }
 
     /// The size of the segment stored at `index` when it is the very file this reader holds open,
@@ -1779,7 +1955,7 @@ final class ProgressiveSegmentReader: @unchecked Sendable {
             switch next() {
             case .bytes(let d): all.append(d)
             case .finished: return all
-            case .abandoned: return nil
+            case .abandoned, .cancelled: return nil
             }
         }
     }
@@ -1802,6 +1978,9 @@ struct SegmentLineage: Equatable, Sendable {
     /// The producer's first segment. Its gate may have opened below the boundary, and its leading
     /// pictures before the keyframe were dropped, so it is not what continuous production writes.
     let opensEpoch: Bool
+    /// AE#1273: the frame grid's band reached to within two source ticks of half a slot from its slot, where
+    /// a producer restarted at this segment may take the neighbouring slot. Not what another producer would write there.
+    var gridContested = false
     /// AE#1211: how far after its first video frame this segment's first audio sample presents, never
     /// negative, the host's audio delay included. AVPlayer reports a run as held from where both
     /// tracks have samples, so a run that opens on this segment reads that much late in
