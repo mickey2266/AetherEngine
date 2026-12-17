@@ -12,6 +12,11 @@ the public-API contract.
 
 ### Fixed
 
+- **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
+  cutoff could shrink to 256 KB on a slow link and never grew past 8 MB, so a fast link with a slow first byte
+  reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
+  request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
+  [Architecture › Source connections](docs/architecture-native.md#source-connections).
 - **Bitstream passthrough goes silent instead of noisy when the output is on the wrong clock (AE#1302, reported by
   FunnyBoy on Discord with a Samsung HW-Q995GF).** The clock was only checked before the start, on a unit of its own.
   Remote IO now watches it while it plays and sends zeros until, and unless, the output runs on the HDMI clock. When Remote

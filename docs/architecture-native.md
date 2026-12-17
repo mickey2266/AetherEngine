@@ -1200,7 +1200,14 @@ The engine publishes the system Now-Playing card and answers the remote commands
   With a `startPosition`, the warm also reads the place a resumed film begins at. `SourcePrewarmStartPoint` opens the head and tail as a sparse file and plans segments from the index there, with the planner the session uses. The first data connection still starts behind the head. When playback reads the span, the reader moves the connection behind it.
 - **Matroska opens.** The player can fetch a distant index while the header downloads. It reads the SeekHead after 16 KB on a cold open or 64 KB during prewarm. Prewarm overlaps requests only where the origin permits it.
 - **Resume.** A producer starting at a later segment skips the trip back to byte zero. With `boundsResumedHeadFetch` on, the first read of a resumed load also asks for only 4 MB.
-- **Forward seeks.** The player keeps the connection for short skips and reconnects for longer ones. Download speed and connection latency set the cutoff. An origin that is pacing requests after a 429 or 503 keeps the full 8 MB, since each reconnect there draws more refusals. Time parked behind a full window does not count toward download speed.
+- **Forward seeks.** The player keeps the connection for short skips and reconnects for longer ones. The cutoff is about what the link delivers in the time a new request takes:
+
+  | Link | Cutoff |
+  |---|---|
+  | Speed or latency not measured yet, or live | 8 MB |
+  | Measured | link rate times the last request's time to first byte, kept between 8 MB and 32 MB |
+
+  The cutoff never drops below 8 MB, so a slow link reads through rather than paying for a new request. The link rate is measured over bursts of delivery, so time parked behind a full window or a stall does not count toward it. The landing prefetch uses the same cutoff to decide which skip targets the window will read through.
 - **Scrubbing back.** When a seek discards the read window, the player keeps up to eight complete 4 MiB blocks nearest the cursor. A return to those bytes needs no new request. They take only free room in the block cache or an older kept block's place, never a block fetched over the network.
 - **Detour block budget** ([`detourBlockBudgetSeconds`](api.md#detourblockbudgetseconds)). A detour block waits at most 4 s before the reader gives up on it and reconnects at that offset (#93). A host whose origin serves only the blocks it already holds at once can lower that wait for one load. `DemuxerOpenProfile` carries it to the playback reader and every reopen.
 - **Tail prefetch and resumed head** ([`sourceTailPrefetchBytes`](api.md#sourcetailprefetchbytes), [`boundsResumedHeadFetch`](api.md#boundsresumedheadfetch)). An open asks for the head and, beside it, for the last 64 KB (#281). A host can raise the second for files with a large index at the end, and bound the first to 4 MB when the load resumes somewhere else. Both are set in `playbackOpenProfile`, so the probe, the loaders and the reload rebuild agree.
