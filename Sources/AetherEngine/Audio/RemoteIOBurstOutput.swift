@@ -3,6 +3,10 @@ import CoreMedia
 import AVFoundation
 import AudioToolbox
 import os
+#if os(tvOS)
+import UIKit
+import AVKit
+#endif
 
 /// AE#1302: the frames `RemoteIOBurstOutput` plays, kept by their frame on the renderer axis, and the
 /// read position that stays contiguous unless the clock moved away from it. Not thread-safe; the output
@@ -184,6 +188,19 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private var clockRate = 0.0
     private var clockKnown = false
     private var silenced = false
+    /// AE#1302: a display mode switch (Match Content) renegotiates the HDMI link, audio included. Bursts that
+    /// run through it left a Samsung HW-Q990F on Multichannel PCM for the whole stream; with Match Content off
+    /// every start passed. While this is set the cycles play idle frames, and once the switch has ended and
+    /// settled Remote IO starts over on the new link, as Zappy's output does. Guarded by `lock`.
+    private var holdingForDisplay = false
+    private var idleDisplay: Int64 = 0
+    /// Bumped by every hold, so a release scheduled for an earlier switch does nothing. Main thread only.
+    private var displayHoldGeneration = 0
+    /// Seconds after a switch ends before the bursts go out on the new link.
+    static let displaySettleSeconds = 1.0
+    /// The longest a hold lasts: `isDisplayModeSwitchInProgress` can stick on some panels, and an end can
+    /// fail to arrive.
+    static let displayHoldCapSeconds = 8.0
 
     /// Called once, off any lock, when Remote IO stops for good under the session (an interruption, a
     /// media services reset). The owner then hands the bursts back to the renderer.
@@ -264,7 +281,72 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
                 self?.lost(reason: name.rawValue)
             })
         }
+        #if os(tvOS)
+        observers.append(center.addObserver(forName: .AVDisplayManagerModeSwitchStart, object: nil, queue: .main) {
+            [weak self] _ in
+            MainActor.assumeIsolated { self?.holdForDisplay(reason: "mode switch started") }
+        })
+        observers.append(center.addObserver(forName: .AVDisplayManagerModeSwitchEnd, object: nil, queue: .main) {
+            [weak self] _ in
+            MainActor.assumeIsolated { self?.releaseAfterDisplaySwitch(after: Self.displaySettleSeconds, reason: "mode switch ended") }
+        })
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, Self.displayModeSwitchInProgress() else { return }
+                self.holdForDisplay(reason: "mode switch already in progress")
+            }
+        }
+        #endif
     }
+
+    #if os(tvOS)
+    @MainActor private static func displayModeSwitchInProgress() -> Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .contains { $0.avDisplayManager.isDisplayModeSwitchInProgress }
+    }
+
+    @MainActor private func holdForDisplay(reason: String) {
+        displayHoldGeneration += 1
+        let generation = displayHoldGeneration
+        os_unfair_lock_lock(lock)
+        holdingForDisplay = true
+        os_unfair_lock_unlock(lock)
+        EngineLog.emit("[RemoteIOBurst] AE#1302 holding the bursts: \(reason)", category: .swPlayback)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.displayHoldCapSeconds) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.displayHoldGeneration == generation else { return }
+                self.releaseAfterDisplaySwitch(after: 0, reason: "hold cap reached")
+            }
+        }
+    }
+
+    @MainActor private func releaseAfterDisplaySwitch(after delay: Double, reason: String) {
+        os_unfair_lock_lock(lock)
+        let holding = holdingForDisplay
+        os_unfair_lock_unlock(lock)
+        guard holding else { return }
+        displayHoldGeneration += 1
+        let generation = displayHoldGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.displayHoldGeneration == generation else { return }
+                // Remote IO starts over on the renegotiated link, then the due frames go out.
+                if let unit = self.unit {
+                    AudioOutputUnitStop(unit)
+                    let status = AudioOutputUnitStart(unit)
+                    EngineLog.emit("[RemoteIOBurst] AE#1302 Remote IO restarted after the display switch (\(reason)), "
+                                   + "status \(status)", category: .swPlayback)
+                }
+                os_unfair_lock_lock(self.lock)
+                self.holdingForDisplay = false
+                self.ring.forgetPosition()
+                os_unfair_lock_unlock(self.lock)
+            }
+        }
+    }
+    #endif
 
     private func lost(reason: String) {
         os_unfair_lock_lock(lock)
@@ -370,7 +452,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
                 "hasData=\(ring.hasData)", "lastStoredStart=\(stored)", "stored=\(storedFrames)",
                 "clock known=\(clockKnown) rate=\(rate) media=\(media)", "silenced=\(silenced)",
                 "played=\(played) missing=\(missing)",
-                "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData)",
+                "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData) display=\(idleDisplay)",
             ]
             debug = parts.joined(separator: " ")
         }
@@ -390,8 +472,9 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         os_unfair_lock_lock(lock)
         defer { os_unfair_lock_unlock(lock) }
         // The relative rate carries the audio device's drift against host time, so 1 is never exact.
-        guard clockKnown, abs(clockRate - 1) < 0.01, !silenced, ring.hasData else {
-            if !clockKnown { idleNoClock += Int64(frames) }
+        guard !holdingForDisplay, clockKnown, abs(clockRate - 1) < 0.01, !silenced, ring.hasData else {
+            if holdingForDisplay { idleDisplay += Int64(frames) }
+            else if !clockKnown { idleNoClock += Int64(frames) }
             else if abs(clockRate - 1) >= 0.01 { idleRate += Int64(frames) }
             else if silenced { idleSilenced += Int64(frames) }
             else { idleNoData += Int64(frames) }
@@ -530,7 +613,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         let resyncs = ring.resyncs
         let missing = ring.framesMissing
         let played = ring.framesFromRing
-        let idle = "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData)"
+        let idle = "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData) display=\(idleDisplay)"
         let stored = storedFrames
         os_unfair_lock_unlock(lock)
         EngineLog.emit("[RemoteIOBurst] stopped, resyncs=\(resyncs) played=\(played) missing=\(missing) frames, "
