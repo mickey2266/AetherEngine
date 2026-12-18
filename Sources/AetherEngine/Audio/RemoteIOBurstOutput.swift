@@ -174,6 +174,8 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private let hostTicksPerSecond: Double
     private let latencySeconds: Double
     private var unit: AudioUnit?
+    /// EXPERIMENT (AE#1302): the session mode before Remote IO switched it to `.default`, as Zappy runs.
+    private var restoredMode: AVAudioSession.Mode?
 
     // Guarded by `lock`. The render callback holds it for one cycle; a writer for one copy.
     private var ring: BurstRing
@@ -407,6 +409,20 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     // MARK: - Remote IO
 
     private func start() -> Bool {
+        // EXPERIMENT (AE#1302): Zappy's working eight-channel Remote IO runs in the default session mode;
+        // movie playback may process multichannel output, which would ruin 8-channel bursts but not stereo.
+        let session = AVAudioSession.sharedInstance()
+        let before = session.mode
+        if before != .default {
+            do {
+                try session.setMode(.default)
+                restoredMode = before
+            } catch {
+                EngineLog.emit("[RemoteIOBurst] session mode stays \(before.rawValue): \(error)", category: .swPlayback)
+            }
+        }
+        EngineLog.emit("[RemoteIOBurst] session category=\(session.category.rawValue) mode=\(session.mode.rawValue) "
+                       + "(was \(before.rawValue)) policy=\(session.routeSharingPolicy.rawValue)", category: .swPlayback)
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -447,10 +463,19 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             AudioOutputUnitStop(unit)
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
+            restoreMode()
             return false
         }
         self.unit = unit
         return true
+    }
+
+    private func restoreMode() {
+        guard let mode = restoredMode else { return }
+        restoredMode = nil
+        do { try AVAudioSession.sharedInstance().setMode(mode) } catch {
+            EngineLog.emit("[RemoteIOBurst] session mode not restored to \(mode.rawValue): \(error)", category: .swPlayback)
+        }
     }
 
     func stop() {
@@ -466,6 +491,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         AudioOutputUnitStop(unit)
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
+        restoreMode()
         os_unfair_lock_lock(lock)
         let resyncs = ring.resyncs
         let missing = ring.framesMissing
