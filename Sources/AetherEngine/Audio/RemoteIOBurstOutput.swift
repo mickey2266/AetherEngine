@@ -443,6 +443,11 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
         let size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         var status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, size)
+        if status == noErr, channels == 8 {
+            let layoutStatus = Self.setHDMIOrderLayout(on: unit)
+            EngineLog.emit("[RemoteIOBurst] AE#1302 experiment: channel layout L R LFE C Ls Rs Rls Rrs "
+                           + (layoutStatus == noErr ? "set" : "refused (\(layoutStatus))"), category: .swPlayback)
+        }
         if status == noErr {
             status = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
                                           &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
@@ -468,6 +473,35 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }
         self.unit = unit
         return true
+    }
+
+    /// EXPERIMENT (AE#1302): Zappy's Remote IO client declares eight channels as L R LFE C Ls Rs Rls Rrs, the
+    /// HDMI output's own order (audiomxd logs `has a valid layout; setting: { tag=0x0, numberDescs=8, … }`).
+    /// Ours declared none, and the mix graph took it as L R C LFE Ls Rs Lc Rc: centre and LFE swapped on the
+    /// way out and Lc/Rc with no place on the HDMI output, which scrambles every burst. Matching the output's
+    /// layout leaves nothing to remap.
+    private static func setHDMIOrderLayout(on unit: AudioUnit) -> OSStatus {
+        let labels: [AudioChannelLabel] = [
+            kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_LFEScreen, kAudioChannelLabel_Center,
+            kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround,
+            kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight,
+        ]
+        let descriptionsOffset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 12
+        let size = descriptionsOffset + labels.count * MemoryLayout<AudioChannelDescription>.stride
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: max(size, MemoryLayout<AudioChannelLayout>.size),
+                                                   alignment: MemoryLayout<AudioChannelLayout>.alignment)
+        defer { raw.deallocate() }
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: max(size, MemoryLayout<AudioChannelLayout>.size))
+        let layout = raw.assumingMemoryBound(to: AudioChannelLayout.self)
+        layout.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+        layout.pointee.mNumberChannelDescriptions = UInt32(labels.count)
+        let descriptions = (raw + descriptionsOffset).assumingMemoryBound(to: AudioChannelDescription.self)
+        for (index, label) in labels.enumerated() {
+            descriptions[index] = AudioChannelDescription(mChannelLabel: label, mChannelFlags: [],
+                                                          mCoordinates: (0, 0, 0))
+        }
+        return AudioUnitSetProperty(unit, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0,
+                                    raw, UInt32(size))
     }
 
     private func restoreMode() {
