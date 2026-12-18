@@ -10,7 +10,26 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **TrueHD under `audioBitstreamPassthroughLossless` goes out through Remote IO (tvOS, experimental, AE#1302).**
+  The renderer's audio queue runs through a time-stretcher even at speed 1, and eight channels did not reach a
+  directly connected Samsung HW-Q990F or Denon AVR-X1700H bit for bit. The renderer now stays muted as the clock
+  for picture, seek and pause, and the bursts play from Remote IO in step with it. Checked with AC-3 forced onto
+  this output (`AETHER_BITSTREAM_REMOTEIO`) on a Sonos Arc: playback, seek and pause held "Dolby 5.1". The
+  eight-channel path itself still needs a receiver on the Apple TV's own port to confirm.
+
+### Fixed
+
+- **DTS-HD under `audioBitstreamPassthroughLossless` drops to its core only for the frame that does not fit**
+  (AE#1302). FFmpeg's default sent the core alone for 60 s after one such frame, and a DTS:X track overflows the
+  192 kHz stereo transport several times a second, so the core never let go. That most likely is why a Samsung
+  HW-Q990F showed plain "DTS" for DTS:X.
+
+- **The audio-only FFmpeg host no longer publishes a time past the end of an item.** The renderer clock runs
+  on past the last sample until the end parks it, and with the main actor held up for a moment the host
+  published that overrun: 4.5 s into a 1.6 s item, or 2.5 s into a 1.6 s item joined by `preloadNext(_:)`.
+  A progress bar jumped past its end. Published time now stops at the last sample the demuxer read.
 
 ## [7.84.0] - 2026-12-18
 
