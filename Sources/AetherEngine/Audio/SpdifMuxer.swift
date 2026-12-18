@@ -12,7 +12,7 @@ import AetherLibavutil
 /// |---|---|---|---|
 /// | AC-3, DTS core | 2 | source rate | one frame |
 /// | E-AC-3 | 2 | 4 x source rate | six audio blocks |
-/// | DTS-HD (type IV) | 2 | 192 kHz (`dtshd_rate`) | one frame, the core alone for each frame that does not fit |
+/// | DTS-HD (type IV) | 8 | 192 kHz (HDMI high bit rate, `dtshd_rate` 768000; experiment) | one frame, whole |
 /// | TrueHD | 8 | 192 kHz (HDMI high bit rate) | 24 access units in one Dolby MAT frame |
 ///
 /// Not thread-safe: the owner serialises `write` and `reset`.
@@ -36,7 +36,9 @@ final class SpdifMuxer {
             }
         }
 
-        var channels: Int { self == .trueHD ? 8 : 2 }
+        /// Experiment (fork, AE#1302): DTS-HD as HDMI high bit rate audio, eight channels at 192 kHz, as TrueHD and
+        /// as Zappy sends DTS:X to a Samsung HW-Q990F, so it takes the eight-channel Remote IO path without MAT.
+        var channels: Int { self == .trueHD || self == .dtsHD ? 8 : 2 }
 
         func outputSampleRate(sourceSampleRate: Int) -> Int {
             switch self {
@@ -141,7 +143,7 @@ final class SpdifMuxer {
         }
         var options: OpaquePointer?
         if codec == .dtsHD {
-            av_dict_set(&options, "dtshd_rate", "192000", 0)
+            av_dict_set(&options, "dtshd_rate", "768000", 0)
             // FFmpeg's default sends the core alone for 60 s after one frame too large for the transport.
             // A DTS:X track overflows several times a second, so the core never let go (AE#1302).
             // 0 strips only the frame that does not fit.

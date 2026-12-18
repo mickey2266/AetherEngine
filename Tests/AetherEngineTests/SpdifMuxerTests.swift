@@ -13,9 +13,9 @@ import CoreMedia
 ///     ffmpeg -f lavfi -i "sine=f=440:r=48000,pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0" -t 1 -c:a truehd -strict -2 tone51.thd
 ///     ffmpeg -i fate-suite/dts/master_audio_7.1_24bit.dts -c copy -t 1 ma71.dts
 ///     for f in *.ac3 *.eac3 *.dts *.ec3 *.thd; do ffmpeg -i $f -c copy -f spdif $f.spdif; done
-///     ffmpeg -i ma71.dts -c copy -f spdif -dtshd_rate 192000 -dtshd_fallback_time 0 ma71.dts.hd.spdif
+///     ffmpeg -i ma71.dts -c copy -f spdif -dtshd_rate 768000 -dtshd_fallback_time 0 ma71.dts.hd.spdif
 ///     ffmpeg -i <a DTS:X track whose peaks overflow type IV at 192 kHz> -c copy -t 3 dtsx-overflow.dts
-///     ffmpeg -i dtsx-overflow.dts -c copy -f spdif -dtshd_rate 192000 -dtshd_fallback_time 0 dtsx-overflow.dts.hd.spdif
+///     ffmpeg -i dtsx-overflow.dts -c copy -f spdif -dtshd_rate 768000 -dtshd_fallback_time 0 dtsx-overflow.dts.hd.spdif
 ///
 /// `joc.ec3` is any E-AC-3 JOC elementary stream.
 private func iecFixture(_ name: String) -> URL {
@@ -143,7 +143,9 @@ struct SpdifMuxerTests {
 
         let lossless = BitstreamPassthroughPolicy(enabled: true, lossless: true)
         #expect(lossless.codec(for: AV_CODEC_ID_DTS, profile: AV_PROFILE_DTS, sampleRate: 48_000) == .dts)
-        #expect(lossless.codec(for: AV_CODEC_ID_DTS, profile: AV_PROFILE_DTS_HD_MA_X, sampleRate: 48_000) == .dtsHD)
+        #expect(lossless.candidate(for: AV_CODEC_ID_DTS, profile: AV_PROFILE_DTS_HD_MA_X, sampleRate: 48_000) == .dtsHD)
+        #expect(lossless.codec(for: AV_CODEC_ID_DTS, profile: AV_PROFILE_DTS_HD_MA_X, sampleRate: 48_000) == nil,
+                "DTS-HD goes in eight channels (experiment), never asked")
         #expect(lossless.candidate(for: AV_CODEC_ID_TRUEHD, sampleRate: 48_000) == .trueHD)
         #expect(lossless.codec(for: AV_CODEC_ID_TRUEHD, sampleRate: 48_000) == nil, "eight channels never asked")
         let eight = SpdifMuxer.Codec.trueHD.transport(sourceSampleRate: 48_000)
@@ -151,6 +153,8 @@ struct SpdifMuxerTests {
         var granted = lossless
         granted.checkedTransports[eight] = true
         #expect(granted.codec(for: AV_CODEC_ID_TRUEHD, sampleRate: 48_000) == .trueHD)
+        #expect(SpdifMuxer.Codec.dtsHD.transport(sourceSampleRate: 48_000) == eight, "DTS-HD shares TrueHD's HBR transport")
+        #expect(granted.codec(for: AV_CODEC_ID_DTS, profile: AV_PROFILE_DTS_HD_MA_X, sampleRate: 48_000) == .dtsHD)
 
         let stereo192 = SpdifMuxer.Codec.eac3.transport(sourceSampleRate: 48_000)
         var refused = core
@@ -162,8 +166,8 @@ struct SpdifMuxerTests {
                       profile: profile, isDTSX: dtsx)
         }
         #expect(core.codec(for: track("dts", "DTS-HD MA", false)) == .dts)
-        #expect(lossless.codec(for: track("dts", "DTS-HD MA", false)) == .dtsHD)
-        #expect(lossless.codec(for: track("dts", "DTS-HD MA + DTS:X", true)) == .dtsHD)
+        #expect(granted.codec(for: track("dts", "DTS-HD MA", false)) == .dtsHD)
+        #expect(granted.codec(for: track("dts", "DTS-HD MA + DTS:X", true)) == .dtsHD)
         #expect(lossless.codec(for: track("dts", nil, true)) == .dts, "isDTSX alone is not what the factory sees")
         #expect(lossless.codec(for: track("dts", "DTS", false)) == .dts)
         #expect(granted.codec(for: track("truehd", nil, false)) == .trueHD)
