@@ -302,6 +302,13 @@ final class AudioOutput: @unchecked Sendable {
         }
     }
 
+    /// Experiment (fork, AE#1302): whether `buffer` carries eight channels.
+    private static func isEightChannel(_ buffer: CMSampleBuffer) -> Bool {
+        guard let format = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return false }
+        return asbd.mChannelsPerFrame == 8
+    }
+
     /// Experiment (fork, AE#1302): a buffer of zeros with `buffer`'s format, time and length.
     private static func silentCopy(of buffer: CMSampleBuffer) -> CMSampleBuffer? {
         guard let format = CMSampleBufferGetFormatDescription(buffer),
@@ -725,8 +732,10 @@ final class AudioOutput: @unchecked Sendable {
         #if os(iOS) || os(tvOS)
         // Experiment (fork, AE#1302): with Remote IO attached the renderer is the clock only, so it gets zeros
         // of the same length and time instead of the bursts, in case its muted copy still reaches the mix.
-        if rendererDetached {
-            // EXPERIMENT (AE#1302): nothing for the renderer; Remote IO alone plays.
+        if rendererDetached || (_keepsBurstsAcrossPause && !burstOutputRetired && Self.isEightChannel(delivered)) {
+            // EXPERIMENT (AE#1302): nothing for the renderer; Remote IO alone plays. Also before Remote IO is
+            // attached: the renderer turned the first eight-channel bursts into scrambled multichannel PCM, and
+            // what a receiver sees first may decide whether it ever looks for bursts again.
         } else if _keepsBurstsAcrossPause, burstOutput != nil, let zeros = Self.silentCopy(of: delivered) {
             renderer.enqueue(zeros)
         } else {
