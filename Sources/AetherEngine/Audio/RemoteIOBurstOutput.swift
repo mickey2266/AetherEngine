@@ -198,6 +198,18 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private var reportedResyncs = 0
     private var reportedMissing: Int64 = 0
 
+    // Diagnostics (AE#1302, fork): why a render cycle played idle frames instead of reading the ring, counted
+    // on the render thread under the lock and logged from the clock timer, never from the render thread.
+    private var idleNoClock: Int64 = 0
+    private var idleRate: Int64 = 0
+    private var idleSilenced: Int64 = 0
+    private var idleNoData: Int64 = 0
+    private var lastDue: Int64?
+    private var storedFrames: Int64 = 0
+    private var lastStoredStart: Int64?
+    private var clockTicks = 0
+    private var debugReports = 0
+
     /// How far the clock may sit from the frame due next before the output follows it. Past a seek or a
     /// pause the gap is the jump itself; while playing it stays near zero, both sides on one clock.
     static let resyncTolerance = 0.04
@@ -292,6 +304,8 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         let start = Int64((pts.seconds * sampleRate).rounded())
         os_unfair_lock_lock(lock)
         ring.write(UnsafeRawPointer(pointer), at: start, frames: Int64(frames))
+        storedFrames += Int64(frames)
+        lastStoredStart = start
         os_unfair_lock_unlock(lock)
     }
 
@@ -338,7 +352,28 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         let resyncs = ring.resyncs
         let missing = ring.framesMissing
         let played = ring.framesFromRing
+        clockTicks += 1
+        // Once a second for the first 15 s: where the clock puts the next frame against what the ring holds,
+        // and why cycles went idle. A line `due` far outside `ring` means the clock and the stored frames sit on
+        // different axes; idle `noData` with `stored` growing means the writes never reach this ring.
+        var debug: String?
+        if clockTicks % 100 == 1, debugReports < 15 {
+            debugReports += 1
+            let due = lastDue.map { String($0) } ?? "-"
+            let stored = lastStoredStart.map { String($0) } ?? "-"
+            let rate = String(format: "%.5f", clockRate)
+            let media = String(format: "%.3f", anchorMediaSeconds)
+            let parts: [String] = [
+                "[RemoteIOBurst] debug \(debugReports)s:", "due=\(due)", "ring=[\(ring.validFrom), \(ring.validTo))",
+                "hasData=\(ring.hasData)", "lastStoredStart=\(stored)", "stored=\(storedFrames)",
+                "clock known=\(clockKnown) rate=\(rate) media=\(media)", "silenced=\(silenced)",
+                "played=\(played) missing=\(missing)",
+                "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData)",
+            ]
+            debug = parts.joined(separator: " ")
+        }
         os_unfair_lock_unlock(lock)
+        if let debug { EngineLog.emit(debug, category: .swPlayback) }
         if resyncs != reportedResyncs || missing - reportedMissing > Int64(sampleRate) {
             reportedResyncs = resyncs
             reportedMissing = missing
@@ -354,13 +389,19 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         defer { os_unfair_lock_unlock(lock) }
         // The relative rate carries the audio device's drift against host time, so 1 is never exact.
         guard clockKnown, abs(clockRate - 1) < 0.01, !silenced, ring.hasData else {
+            if !clockKnown { idleNoClock += Int64(frames) }
+            else if abs(clockRate - 1) >= 0.01 { idleRate += Int64(frames) }
+            else if silenced { idleSilenced += Int64(frames) }
+            else { idleNoData += Int64(frames) }
             ring.writeIdle(frames: frames, into: buffer)
             ring.forgetPosition()
             return
         }
         let hostSeconds = Double(hostTime) / hostTicksPerSecond + latencySeconds
         let media = anchorMediaSeconds + (hostSeconds - anchorHostSeconds) * clockRate
-        ring.read(due: Int64((media * sampleRate).rounded()), frames: frames, into: buffer)
+        let due = Int64((media * sampleRate).rounded())
+        lastDue = due
+        ring.read(due: due, frames: frames, into: buffer)
     }
 
     // MARK: - Remote IO
@@ -428,8 +469,12 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         os_unfair_lock_lock(lock)
         let resyncs = ring.resyncs
         let missing = ring.framesMissing
+        let played = ring.framesFromRing
+        let idle = "idle noClock=\(idleNoClock) rate=\(idleRate) silenced=\(idleSilenced) noData=\(idleNoData)"
+        let stored = storedFrames
         os_unfair_lock_unlock(lock)
-        EngineLog.emit("[RemoteIOBurst] stopped, resyncs=\(resyncs) missing=\(missing) frames", category: .swPlayback)
+        EngineLog.emit("[RemoteIOBurst] stopped, resyncs=\(resyncs) played=\(played) missing=\(missing) frames, "
+                       + "stored=\(stored), \(idle)", category: .swPlayback)
     }
 }
 
