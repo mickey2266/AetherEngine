@@ -268,6 +268,10 @@ final class AudioOutput: @unchecked Sendable {
     private var burstOutputBuilding = false
     private var burstOutputPending: [CMSampleBuffer] = []
     private var burstOutputRetired = false
+    /// EXPERIMENT (fork, AE#1302): with eight-channel bursts on Remote IO the renderer is taken off the
+    /// synchronizer and gets nothing, so Remote IO is the only audio client, as in Zappy. The clock runs
+    /// on host time. Guarded by `lock`.
+    private var rendererDetached = false
 
     /// Called with `lock` held, for every burst buffer the renderer gets.
     private func mirrorBurstLocked(_ buffer: CMSampleBuffer) {
@@ -329,6 +333,23 @@ final class AudioOutput: @unchecked Sendable {
         built.setOnLost { [weak self] in self?.dropBurstOutput() }
         burstOutput = built
         applyVolumeLocked()
+        if built.channels == 8 {
+            let at = synchronizer.currentTime()
+            synchronizer.removeRenderer(renderer, at: .invalid, completionHandler: nil)
+            renderer.flush()
+            rendererDetached = true
+            EngineLog.emit("[AudioOutput] AE#1302 experiment: renderer off the synchronizer at "
+                           + "\(String(format: "%.3f", at.seconds)) s, Remote IO is the only audio client, "
+                           + "the clock runs on host time", category: .swPlayback)
+        }
+    }
+
+    /// EXPERIMENT (AE#1302): the renderer back on the synchronizer when Remote IO goes. Called with `lock` held.
+    private func reattachRendererLocked() {
+        guard rendererDetached else { return }
+        rendererDetached = false
+        synchronizer.addRenderer(renderer)
+        EngineLog.emit("[AudioOutput] AE#1302 experiment: renderer back on the synchronizer", category: .swPlayback)
     }
 
     /// Remote IO went away under the session: the renderer plays the bursts again, unmuted.
@@ -337,6 +358,7 @@ final class AudioOutput: @unchecked Sendable {
         let dropped = burstOutput
         burstOutput = nil
         burstOutputRetired = true
+        reattachRendererLocked()
         applyVolumeLocked()
         lock.unlock()
         dropped?.stop()
@@ -703,7 +725,9 @@ final class AudioOutput: @unchecked Sendable {
         #if os(iOS) || os(tvOS)
         // Experiment (fork, AE#1302): with Remote IO attached the renderer is the clock only, so it gets zeros
         // of the same length and time instead of the bursts, in case its muted copy still reaches the mix.
-        if _keepsBurstsAcrossPause, burstOutput != nil, let zeros = Self.silentCopy(of: delivered) {
+        if rendererDetached {
+            // EXPERIMENT (AE#1302): nothing for the renderer; Remote IO alone plays.
+        } else if _keepsBurstsAcrossPause, burstOutput != nil, let zeros = Self.silentCopy(of: delivered) {
             renderer.enqueue(zeros)
         } else {
             renderer.enqueue(delivered)
