@@ -298,6 +298,19 @@ final class AudioOutput: @unchecked Sendable {
         }
     }
 
+    /// Experiment (fork, AE#1302): a buffer of zeros with `buffer`'s format, time and length.
+    private static func silentCopy(of buffer: CMSampleBuffer) -> CMSampleBuffer? {
+        guard let format = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return nil }
+        let frames = CMSampleBufferGetNumSamples(buffer)
+        guard frames > 0 else { return nil }
+        let zeros = [UInt8](repeating: 0, count: frames * Int(asbd.mBytesPerFrame))
+        return zeros.withUnsafeBytes {
+            AudioSampleBuffers.make(bytes: $0, time: CMSampleBufferGetPresentationTimeStamp(buffer),
+                                    formatDescription: format, sampleCount: frames, compressedPacket: false)
+        }
+    }
+
     private func attachBurstOutput(_ built: RemoteIOBurstOutput?) {
         lock.lock()
         defer { lock.unlock() }
@@ -687,9 +700,17 @@ final class AudioOutput: @unchecked Sendable {
                 + String(format: "%+.0f ms", offset.seconds * 1000)
                 + String(format: " (sample at %.3fs delivered at %.3fs)", source, source + offset.seconds)
         }
-        renderer.enqueue(delivered)
         #if os(iOS) || os(tvOS)
+        // Experiment (fork, AE#1302): with Remote IO attached the renderer is the clock only, so it gets zeros
+        // of the same length and time instead of the bursts, in case its muted copy still reaches the mix.
+        if _keepsBurstsAcrossPause, burstOutput != nil, let zeros = Self.silentCopy(of: delivered) {
+            renderer.enqueue(zeros)
+        } else {
+            renderer.enqueue(delivered)
+        }
         if _keepsBurstsAcrossPause { mirrorBurstLocked(delivered) }
+        #else
+        renderer.enqueue(delivered)
         #endif
         if _keepsBurstsAcrossPause {
             let keepFrom = CMTimeSubtract(synchronizer.currentTime(), CMTime(value: 1, timescale: 2))
