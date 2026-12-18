@@ -92,7 +92,15 @@ enum BitstreamOutput {
         let session = AVAudioSession.sharedInstance()
         let started = Date()
         clearChannelPreference(session)
-        await playMATDetour(seconds: resetSeconds)
+        // EXPERIMENT (fork, AE#1302): no MAT detour before an eight-channel transport. Zappy goes straight to
+        // eight channels at 192 kHz and its bursts reach a Samsung HW-Q990F; ours follow the detour (the soundbar
+        // shows Dolby Atmos while loading) and arrive as Multichannel PCM. The detour was measured for
+        // two-channel bursts on Sonos, which keep it.
+        if transport.channels > 2 {
+            EngineLog.emit("[Passthrough] AE#1302 experiment: no MAT detour before \(transport)", category: .engine)
+        } else {
+            await playMATDetour(seconds: resetSeconds)
+        }
         guard stillCurrent() else {
             EngineLog.emit("[Passthrough] load superseded during the detour; session left as it is", category: .engine)
             return false
