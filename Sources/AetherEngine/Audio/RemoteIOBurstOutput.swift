@@ -404,6 +404,19 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         let due = Int64((media * sampleRate).rounded())
         lastDue = due
         ring.read(due: due, frames: frames, into: buffer)
+        // EXPERIMENT (AE#1302): tvOS may treat an 8-channel stream without a layout as 7.1 in Core Audio order
+        // (L R C LFE …) and reorder it to HDMI's (L R LFE C …) on the way out. That swaps the third and fourth
+        // words of every frame, which in an IEC 61937 burst are Pc and Pd, the burst type and length: a
+        // receiver then sees Multichannel PCM. Swapping them here undoes it, if that is what happens.
+        if channels == 8 {
+            let words = buffer.assumingMemoryBound(to: Int16.self)
+            for frame in 0..<frames {
+                let base = frame * 8
+                let third = words[base + 2]
+                words[base + 2] = words[base + 3]
+                words[base + 3] = third
+            }
+        }
     }
 
     // MARK: - Remote IO
