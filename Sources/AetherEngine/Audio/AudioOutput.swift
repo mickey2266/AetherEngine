@@ -308,6 +308,17 @@ final class AudioOutput: @unchecked Sendable {
     /// Zeros add nothing to what Remote IO plays. Other transports get zeros only with
     /// AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER. Not once Remote IO failed or was lost: the renderer then
     /// carries the bursts as before. Called with `lock` held.
+    /// TEST (AE#1302): eight-channel bursts go to the renderer not even as zeros. It stays on the synchronizer
+    /// with an empty queue, so Remote IO is the only client playing, as in Zappy and in the test build that
+    /// passed repeatedly (which took the renderer off the synchronizer too). Nothing goes back to it after a
+    /// pause either. Called with `lock` held.
+    private func rendererSkipsLocked(_ buffer: CMSampleBuffer) -> Bool {
+        guard !burstOutputRetired, !burstOutputFailed,
+              let format = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return false }
+        return asbd.mChannelsPerFrame == 8 && RemoteIOBurstOutput.takes(channels: 8)
+    }
+
     private func silentRendererCopyLocked(of buffer: CMSampleBuffer) -> CMSampleBuffer? {
         guard !burstOutputRetired, !burstOutputFailed,
               let format = CMSampleBufferGetFormatDescription(buffer),
@@ -713,14 +724,16 @@ final class AudioOutput: @unchecked Sendable {
                 + String(format: " (sample at %.3fs delivered at %.3fs)", source, source + offset.seconds)
         }
         var toRenderer = delivered
+        var rendererSkips = false
         #if os(iOS) || os(tvOS)
+        rendererSkips = _keepsBurstsAcrossPause && rendererSkipsLocked(delivered)
         if _keepsBurstsAcrossPause, let silent = silentRendererCopyLocked(of: delivered) { toRenderer = silent }
         #endif
-        renderer.enqueue(toRenderer)
+        if !rendererSkips { renderer.enqueue(toRenderer) }
         #if os(iOS) || os(tvOS)
         if _keepsBurstsAcrossPause { mirrorBurstLocked(delivered) }
         #endif
-        if _keepsBurstsAcrossPause {
+        if _keepsBurstsAcrossPause, !rendererSkips {
             let keepFrom = CMTimeSubtract(synchronizer.currentTime(), CMTime(value: 1, timescale: 2))
             if let first = deliveredBursts.first, CMSampleBufferGetPresentationTimeStamp(first) < keepFrom {
                 deliveredBursts.removeAll { CMSampleBufferGetPresentationTimeStamp($0) < keepFrom }
