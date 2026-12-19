@@ -109,6 +109,11 @@ final class SoftwareBitstreamPassthrough: SoftwareAudioProducing, @unchecked Sen
         guard !bytes.isEmpty, let start = burstStart else { return [] }
         burstStart = nil
         let frames = bytes.count / muxer.bytesPerFrame
+        // TEST (AE#1302): eight-channel bursts have no pause burst, so the start was 300 ms of zeros on
+        // top of the lead-in; Zappy's working start plays bursts at once. Eight channels start on the bursts.
+        if silentFramesLeft > 0, codec.channels == 8 {
+            silentFramesLeft = 0
+        }
         if silentFramesLeft > 0 {
             silentFramesLeft -= frames
             // Pause bursts, not zeros: after zeros a Sonos Beam fell back to "PCM 2.0" for seconds,
