@@ -268,6 +268,8 @@ final class AudioOutput: @unchecked Sendable {
     private var burstOutputBuilding = false
     private var burstOutputPending: [CMSampleBuffer] = []
     private var burstOutputRetired = false
+    /// Remote IO could not be built; the renderer carries the bursts as before.
+    private var burstOutputFailed = false
 
     /// Called with `lock` held, for every burst buffer the renderer gets.
     private func mirrorBurstLocked(_ buffer: CMSampleBuffer) {
@@ -298,14 +300,20 @@ final class AudioOutput: @unchecked Sendable {
         }
     }
 
-    /// AE#1302 diagnostic (AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER): the renderer gets zeros of the same
-    /// length instead of the bursts Remote IO takes, so only Remote IO carries them into the mix. Rules out
-    /// the muted renderer as what changes them on the way. With Remote IO not starting or lost, the session is silent.
-    private static func silentRendererCopy(of buffer: CMSampleBuffer) -> CMSampleBuffer? {
-        guard RemoteIOBurstOutput.rendererGetsSilence,
+    /// AE#1302: what the renderer gets instead of a burst buffer, or nil for the buffer itself. Eight-channel
+    /// bursts go out through Remote IO only, and the renderer, still the clock, gets zeros of the same format,
+    /// time and length from the first buffer on (they also stay in `deliveredBursts`, so a pause queues zeros
+    /// again). Its mixer does not pass eight channels through untouched: the few dozen milliseconds of bursts
+    /// it played before Remote IO took over left a Samsung HW-Q990F on Multichannel PCM for the whole stream.
+    /// Zeros add nothing to what Remote IO plays. Other transports get zeros only with
+    /// AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER. Not once Remote IO failed or was lost: the renderer then
+    /// carries the bursts as before. Called with `lock` held.
+    private func silentRendererCopyLocked(of buffer: CMSampleBuffer) -> CMSampleBuffer? {
+        guard !burstOutputRetired, !burstOutputFailed,
               let format = CMSampleBufferGetFormatDescription(buffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
-              RemoteIOBurstOutput.takes(channels: Int(asbd.mChannelsPerFrame)) else { return nil }
+              RemoteIOBurstOutput.takes(channels: Int(asbd.mChannelsPerFrame)),
+              asbd.mChannelsPerFrame == 8 || RemoteIOBurstOutput.rendererGetsSilence else { return nil }
         let frames = CMSampleBufferGetNumSamples(buffer)
         let zeros = [UInt8](repeating: 0, count: frames * Int(asbd.mBytesPerFrame))
         return zeros.withUnsafeBytes {
@@ -323,6 +331,7 @@ final class AudioOutput: @unchecked Sendable {
         guard let built, !burstOutputRetired else {
             built?.stop()
             if built == nil {
+                burstOutputFailed = true
                 EngineLog.emit("[AudioOutput] AE#1302 Remote IO did not start; the bursts stay on the renderer",
                                category: .swPlayback)
             }
@@ -705,7 +714,7 @@ final class AudioOutput: @unchecked Sendable {
         }
         var toRenderer = delivered
         #if os(iOS) || os(tvOS)
-        if _keepsBurstsAcrossPause, let silent = Self.silentRendererCopy(of: delivered) { toRenderer = silent }
+        if _keepsBurstsAcrossPause, let silent = silentRendererCopyLocked(of: delivered) { toRenderer = silent }
         #endif
         renderer.enqueue(toRenderer)
         #if os(iOS) || os(tvOS)
