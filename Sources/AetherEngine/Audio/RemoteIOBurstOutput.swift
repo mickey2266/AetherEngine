@@ -461,8 +461,21 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
                 EngineLog.emit("[RemoteIOBurst] session mode stays \(before.rawValue): \(error)", category: .swPlayback)
             }
         }
-        EngineLog.emit("[RemoteIOBurst] session mode \(session.mode.rawValue) (was \(before.rawValue))",
-                       category: .swPlayback)
+        // AE#1302: the rate is asked for here, right before Remote IO, not seconds earlier in prepare. In
+        // audiomxd the HDMI output's IO moved off the time-sync clock only on a restart that came within
+        // ~200 ms of the rate change (Zappy's); ours, 2.4 s after it, came back on the time-sync clock.
+        var rateWait = 0.0
+        if channels == 8 {
+            do { try session.setPreferredSampleRate(sampleRate) } catch {
+                EngineLog.emit("[RemoteIOBurst] \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
+            }
+            while session.sampleRate != sampleRate, rateWait < 1.0 {
+                Thread.sleep(forTimeInterval: 0.005)
+                rateWait += 0.005
+            }
+        }
+        EngineLog.emit("[RemoteIOBurst] session mode \(session.mode.rawValue) (was \(before.rawValue)), "
+                       + "\(Int(session.sampleRate)) Hz after \(Int(rateWait * 1000)) ms", category: .swPlayback)
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -517,10 +530,11 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     /// did eight-channel bursts reach a Samsung HW-Q990F intact: every start that played as Multichannel PCM
     /// ran on `ATSAC`, every one that played as Atmos on the HDMI clock. Zappy does this stop and restart
     /// about 70 ms in; the clock then stays on HDMI for every later start, ours included, until the HDMI device
-    /// is rebuilt (an Apple TV restart, the soundbar power-cycled). A restart 10 ms after the stop came before
-    /// the hardware stopped and changed nothing, so this one waits `clockRestartGap`.
-    static let clockRestartDelay = 0.2
-    static let clockRestartGap = 0.1
+    /// is rebuilt (an Apple TV restart, the soundbar power-cycled). Zappy's timing: the rate set, Remote IO started
+    /// about 110 ms later, stopped about 60 ms after that, started again about 25 ms later. A restart 200 ms in
+    /// and 2.4 s after the rate change came back on the time-sync clock.
+    static let clockRestartDelay = 0.06
+    static let clockRestartGap = 0.03
 
     private func scheduleClockRestart(_ unit: AudioUnit) {
         guard channels == 8 else { return }

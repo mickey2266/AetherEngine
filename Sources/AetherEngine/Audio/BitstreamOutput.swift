@@ -108,8 +108,13 @@ enum BitstreamOutput {
         savedRate.withLock { saved in
             if saved == nil { saved = session.preferredSampleRate }
         }
-        do { try session.setPreferredSampleRate(Double(transport.sampleRate)) } catch {
-            EngineLog.emit("[Passthrough] sample rate \(transport.sampleRate) refused: \(error)", category: .engine)
+        // AE#1302: eight-channel bursts ask for their rate only when Remote IO starts (`RemoteIOBurstOutput`),
+        // so the HDMI output's rate change comes just before Remote IO's restart, as in Zappy's start.
+        let rateAtRemoteIO = transport.channels == 8 && RemoteIOBurstOutput.takes(channels: 8)
+        if !rateAtRemoteIO {
+            do { try session.setPreferredSampleRate(Double(transport.sampleRate)) } catch {
+                EngineLog.emit("[Passthrough] sample rate \(transport.sampleRate) refused: \(error)", category: .engine)
+            }
         }
         // TrueHD's transport: eight channels, asked after the rate (the order that landed 8 at 192 kHz).
         // Two-channel bursts keep no preference at all (`clearChannelPreference`).
@@ -123,7 +128,7 @@ enum BitstreamOutput {
         try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
         let rate = Int(session.sampleRate.rounded())
         let channels = session.outputNumberOfChannels
-        let ready = rate == transport.sampleRate && channels >= transport.channels
+        let ready = (rateAtRemoteIO || rate == transport.sampleRate) && channels >= transport.channels
         EngineLog.emit(
             "[Passthrough] output \(ready ? "ready" : "NOT ready") in \(Int(Date().timeIntervalSince(started) * 1000))ms: "
             + "rate \(rate) channels \(channels) (asked \(transport)) ports \(session.currentRoute.outputs.map(\.portName))",
