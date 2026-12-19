@@ -211,6 +211,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private var unit: AudioUnit?
     /// AE#1302: the session mode before Remote IO switched it to `.default`, as Zappy runs. Restored on stop.
     private var restoredMode: AVAudioSession.Mode?
+    private var restoredChannels: Int?
     /// The preferred sample rate found before `start()` asked for the bursts' rate, handed back in `stop()`.
     private var restoredRate: Double?
     /// TEST (AE#1302): a CoreMedia audio clock on the current output, with a running timebase on it, for the
@@ -462,6 +463,13 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // session eligible for dialogue enhancement, which adds a processor to the mix.
         let session = AVAudioSession.sharedInstance()
         let before = session.mode
+        // The primer (Zappy's order) already left the mode, rate and channels as Zappy runs; what it found
+        // is what our stop hands back.
+        let handBack = Self.primerHandBack.withLock { saved -> HandBack? in defer { saved = nil }; return saved }
+        if let handBack {
+            if handBack.mode != AVAudioSession.Mode.default.rawValue { restoredMode = AVAudioSession.Mode(rawValue: handBack.mode) }
+            restoredChannels = handBack.channels
+        }
         if before != .default {
             do {
                 try session.setMode(.default)
@@ -475,7 +483,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // ~200 ms of the rate change (Zappy's); ours, 2.4 s after it, came back on the time-sync clock.
         var rateWait = 0.0
         if channels == 8 {
-            restoredRate = session.preferredSampleRate
+            restoredRate = handBack?.rate ?? session.preferredSampleRate
             do { try session.setPreferredSampleRate(sampleRate) } catch {
                 EngineLog.emit("[RemoteIOBurst] \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
             }
@@ -570,41 +578,49 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }
     }
 
-    /// AE#1302: a short Remote IO play of silence, started and stopped before the renderer plays, so the HDMI
-    /// output moves off the time-sync clock. In audiomxd, eight-channel bursts reached a Samsung HW-Q990F
-    /// intact only once the output ran on the HDMI device's own clock; the system picks it ("media clock is
-    /// <HDMI>", "Setting clock for VAD … to <HDMI>") when the last client playing to it stops, as Zappy's
-    /// Remote IO does a moment after its start, and keeps it until the HDMI device is rebuilt. Our own restarts
-    /// never got there: the renderer, the engine's clock, still counted as playing, so the hardware kept
-    /// running and nothing was picked again. Here nothing of ours plays yet. Leaves the preferred rate as found.
+    /// AE#1302: Zappy's passthrough start, in its order, played with silence and stopped before the renderer
+    /// plays, so the HDMI output moves off the time-sync clock. In audiomxd, eight-channel bursts reached a
+    /// Samsung HW-Q990F intact only once the output ran on the HDMI device's own clock; the system picked it
+    /// ("No clock with UID <HDMI> found!", "media clock is <HDMI>") at Zappy's Remote IO stop ~56 ms after its
+    /// start, and kept it until the HDMI device was rebuilt. Zappy's order (first-lock capture, 17:19):
+    /// category batch (MediaPlayback, Default, long-form audio) → BestAvailableContentType Multichannel →
+    /// 192 kHz → 8 channels → activate (the output restarts at 192 kHz with 576-frame buffers) → 192 kHz again
+    /// → Remote IO start (buffers 576 → 2304) → stop ~56 ms later. Our session was active since loading, at
+    /// 44.1 kHz; it is deactivated first so the activation here is a fresh one like Zappy's. The rate, mode
+    /// and channel preference stay as Zappy leaves them until our own Remote IO stops (`takePrimerHandBack`):
+    /// a rate change after the stop reconfigures the output and its clock again.
     static func primeHDMIClock(sampleRate: Double) {
         let session = AVAudioSession.sharedInstance()
-        // AE#1302: Zappy sets `supportsMultichannelContent` (MX `BestAvailableContentType`) to true right before
-        // each passthrough start and to false when it stops; its first Remote IO stop after that set is where
-        // audiomxd logged "media clock is <HDMI>". Our engine sets it once, at configuration. Here it goes
-        // false and back to true, so the session reports a fresh change to multichannel content before the stop.
-        var contentNote = "multichannel content "
-        do {
-            try session.setSupportsMultichannelContent(false)
-            try session.setSupportsMultichannelContent(true)
-            contentNote += "set again (\(session.supportsMultichannelContent))"
-        } catch {
-            contentNote += "refused: \(error)"
+        var notes: [String] = []
+        let found = HandBack(rate: session.preferredSampleRate, mode: session.mode.rawValue,
+                             channels: session.preferredOutputNumberOfChannels)
+        primerHandBack.withLock { $0 = found }
+        let step: (String, () throws -> Void) -> Void = { name, body in
+            do { try body(); notes.append(name) } catch { notes.append("\(name) FAILED (\(error))") }
         }
-        let found = session.preferredSampleRate
-        do { try session.setPreferredSampleRate(sampleRate) } catch {
-            EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
+        step("deactivated") { try session.setActive(false) }
+        step("playback/default/\(AetherEngine.audioSessionRouteSharingPolicy.rawValue)") {
+            try session.setCategory(.playback, mode: .default, policy: AetherEngine.audioSessionRouteSharingPolicy)
         }
+        step("multichannel content") { try session.setSupportsMultichannelContent(true) }
+        step("\(Int(sampleRate)) Hz") { try session.setPreferredSampleRate(sampleRate) }
+        ChannelPreferenceLedger.shared.noteBeforeWrite(preferredNow: session.preferredOutputNumberOfChannels)
+        step("8 ch") { try session.setPreferredOutputNumberOfChannels(8) }
+        let activating = Date()
+        step("activated") { try session.setActive(true) }
+        notes.append("(\(Int(Date().timeIntervalSince(activating) * 1000)) ms, \(Int(session.sampleRate)) Hz, "
+                     + "\(session.outputNumberOfChannels) ch)")
+        step("\(Int(sampleRate)) Hz again") { try session.setPreferredSampleRate(sampleRate) }
         var waited = 0.0
         while session.sampleRate != sampleRate, waited < 1.0 {
             Thread.sleep(forTimeInterval: 0.005)
             waited += 0.005
         }
+        if waited > 0 { notes.append("rate waited \(Int(waited * 1000)) ms") }
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
         var made: AudioUnit?
-        var notes: [String] = []
         if let component = AudioComponentFindNext(nil, &description),
            AudioComponentInstanceNew(component, &made) == noErr, let unit = made {
             var format = AudioStreamBasicDescription(
@@ -628,10 +644,10 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             }
             if status == noErr { status = AudioUnitInitialize(unit) }
             if status == noErr { status = AudioOutputUnitStart(unit) }
-            notes.append("start \(status)")
+            notes.append("Remote IO start \(status)")
             if status == noErr {
                 Thread.sleep(forTimeInterval: primerPlaySeconds)
-                notes.append("stop \(AudioOutputUnitStop(unit))")
+                notes.append("stop \(AudioOutputUnitStop(unit)) after \(Int(primerPlaySeconds * 1000)) ms")
             }
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
@@ -639,16 +655,23 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         } else {
             notes.append("no Remote IO")
         }
-        do { try session.setPreferredSampleRate(found) } catch {
-            notes.append("rate not handed back (\(error))")
-        }
-        EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(contentNote), \(Int(session.sampleRate)) Hz after \(Int(waited * 1000)) ms, "
-                       + "silence for \(Int(primerPlaySeconds * 1000)) ms, \(notes.joined(separator: ", ")), "
-                       + "then \(Int(primerStoppedSeconds * 1000)) ms stopped", category: .swPlayback)
+        EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer (Zappy's order): \(notes.joined(separator: ", ")), "
+                       + "then \(Int(primerStoppedSeconds * 1000)) ms stopped; now \(Int(session.sampleRate)) Hz "
+                       + "\(session.outputNumberOfChannels) ch, mode \(session.mode.rawValue); handed back at our stop: "
+                       + "\(Int(found.rate)) Hz, \(found.mode), \(found.channels) ch", category: .swPlayback)
     }
 
-    static let primerPlaySeconds = 0.08
-    static let primerStoppedSeconds = 0.25
+    struct HandBack: Sendable {
+        let rate: Double
+        let mode: String
+        let channels: Int
+    }
+
+    /// What the primer found before Zappy's order, handed back when our Remote IO stops.
+    static let primerHandBack = OSAllocatedUnfairLock<HandBack?>(initialState: nil)
+
+    static let primerPlaySeconds = 0.056
+    static let primerStoppedSeconds = 0.02
 
     private func startMediaClock() {
         var clock: CMClock?
@@ -689,6 +712,14 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     }
 
     private func restoreMode() {
+        if let channels = restoredChannels {
+            restoredChannels = nil
+            let session = AVAudioSession.sharedInstance()
+            ChannelPreferenceLedger.shared.noteBeforeWrite(preferredNow: session.preferredOutputNumberOfChannels)
+            do { try session.setPreferredOutputNumberOfChannels(max(channels, 0)) } catch {
+                EngineLog.emit("[RemoteIOBurst] channel preference not handed back (\(channels)): \(error)", category: .swPlayback)
+            }
+        }
         guard let mode = restoredMode else { return }
         restoredMode = nil
         do { try AVAudioSession.sharedInstance().setMode(mode) } catch {
