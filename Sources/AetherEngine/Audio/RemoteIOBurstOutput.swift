@@ -507,7 +507,36 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             return false
         }
         self.unit = unit
+        scheduleClockRestart(unit)
         return true
+    }
+
+    /// AE#1302: once Remote IO has played for a moment, stop it until the audio hardware has really stopped,
+    /// then start it again. In audiomxd that restart moves the HDMI output's IO from the time-sync clock
+    /// (`ATSAC`) to the HDMI device's own clock ("set clock device … on audio device"), and only on that clock
+    /// did eight-channel bursts reach a Samsung HW-Q990F intact: every start that played as Multichannel PCM
+    /// ran on `ATSAC`, every one that played as Atmos on the HDMI clock. Zappy does this stop and restart
+    /// about 70 ms in; the clock then stays on HDMI for every later start, ours included, until the HDMI device
+    /// is rebuilt (an Apple TV restart, the soundbar power-cycled). A restart 10 ms after the stop came before
+    /// the hardware stopped and changed nothing, so this one waits `clockRestartGap`.
+    static let clockRestartDelay = 0.2
+    static let clockRestartGap = 0.1
+
+    private func scheduleClockRestart(_ unit: AudioUnit) {
+        guard channels == 8 else { return }
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.clockRestartDelay) {
+            [weak self] in
+            guard let self, let current = self.unit, current == unit else { return }
+            let stopped = AudioOutputUnitStop(current)
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.clockRestartGap) {
+                [weak self] in
+                guard let self, let again = self.unit, again == unit else { return }
+                let started = AudioOutputUnitStart(again)
+                EngineLog.emit("[RemoteIOBurst] AE#1302 restarted after \(Int(Self.clockRestartDelay * 1000)) ms "
+                               + "for the HDMI clock: stop \(stopped), \(Int(Self.clockRestartGap * 1000)) ms "
+                               + "stopped, start \(started)", category: .swPlayback)
+            }
+        }
     }
 
     private func restoreMode() {
