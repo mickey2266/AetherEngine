@@ -524,6 +524,13 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             return false
         }
         self.unit = unit
+        // TEST (AE#1302): back from the builds that worked (d8fc3f2, de4e623): the HDMI channel order declared
+        // on the unit. Every build without it failed, the last one 10 starts out of 10.
+        if channels == 8 {
+            let layoutStatus = Self.setHDMIOrderLayout(on: unit)
+            EngineLog.emit("[RemoteIOBurst] AE#1302 TEST: channel layout L R LFE C Ls Rs Rls Rrs "
+                           + (layoutStatus == noErr ? "set" : "refused (\(layoutStatus))"), category: .swPlayback)
+        }
         // TEST (AE#1302): Zappy starts Remote IO, stops it about 175 ms later and starts it again 10 ms after
         // that, then plays on. Copied as is.
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.175) { [weak self] in
@@ -536,6 +543,30 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             }
         }
         return true
+    }
+
+    private static func setHDMIOrderLayout(on unit: AudioUnit) -> OSStatus {
+        let labels: [AudioChannelLabel] = [
+            kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_LFEScreen, kAudioChannelLabel_Center,
+            kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround,
+            kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight,
+        ]
+        let descriptionsOffset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 12
+        let size = descriptionsOffset + labels.count * MemoryLayout<AudioChannelDescription>.stride
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: max(size, MemoryLayout<AudioChannelLayout>.size),
+                                                   alignment: MemoryLayout<AudioChannelLayout>.alignment)
+        defer { raw.deallocate() }
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: max(size, MemoryLayout<AudioChannelLayout>.size))
+        let layout = raw.assumingMemoryBound(to: AudioChannelLayout.self)
+        layout.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+        layout.pointee.mNumberChannelDescriptions = UInt32(labels.count)
+        let descriptions = (raw + descriptionsOffset).assumingMemoryBound(to: AudioChannelDescription.self)
+        for (index, label) in labels.enumerated() {
+            descriptions[index] = AudioChannelDescription(mChannelLabel: label, mChannelFlags: [],
+                                                          mCoordinates: (0, 0, 0))
+        }
+        return AudioUnitSetProperty(unit, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0,
+                                    raw, UInt32(size))
     }
 
     private func restoreMode() {
