@@ -211,6 +211,15 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private var unit: AudioUnit?
     /// AE#1302: the session mode before Remote IO switched it to `.default`, as Zappy runs. Restored on stop.
     private var restoredMode: AVAudioSession.Mode?
+    /// The preferred sample rate found before `start()` asked for the bursts' rate, handed back in `stop()`.
+    private var restoredRate: Double?
+    /// TEST (AE#1302): a CoreMedia audio clock on the current output, with a running timebase on it, for the
+    /// whole play. audiomxd moved the HDMI output off the time-sync clock (`ATSAC`) onto the HDMI device's
+    /// own clock, the only one on which eight-channel bursts reached a Samsung HW-Q990F intact, only after it
+    /// logged "media clock is <HDMI>"; something in Zappy registers that media clock, our engine never has.
+    /// Whether an audio clock does is the test.
+    private var mediaClock: CMClock?
+    private var mediaTimebase: CMTimebase?
 
     // Guarded by `lock`. The render callback holds it for one cycle; a writer for one copy.
     private var ring: BurstRing
@@ -466,6 +475,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // ~200 ms of the rate change (Zappy's); ours, 2.4 s after it, came back on the time-sync clock.
         var rateWait = 0.0
         if channels == 8 {
+            restoredRate = session.preferredSampleRate
             do { try session.setPreferredSampleRate(sampleRate) } catch {
                 EngineLog.emit("[RemoteIOBurst] \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
             }
@@ -476,12 +486,19 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }
         EngineLog.emit("[RemoteIOBurst] session mode \(session.mode.rawValue) (was \(before.rawValue)), "
                        + "\(Int(session.sampleRate)) Hz after \(Int(rateWait * 1000)) ms", category: .swPlayback)
+        if channels == 8 { startMediaClock() }
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
-        guard let component = AudioComponentFindNext(nil, &description) else { return false }
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            restoreMode(); restoreRate(); stopMediaClock()
+            return false
+        }
         var made: AudioUnit?
-        guard AudioComponentInstanceNew(component, &made) == noErr, let unit = made else { return false }
+        guard AudioComponentInstanceNew(component, &made) == noErr, let unit = made else {
+            restoreMode(); restoreRate(); stopMediaClock()
+            return false
+        }
         // Int16 interleaved and no channel layout: nothing for CoreAudio to reorder or convert.
         var format = AudioStreamBasicDescription(
             mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
@@ -517,6 +534,8 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
             restoreMode()
+            restoreRate()
+            stopMediaClock()
             return false
         }
         self.unit = unit
@@ -530,11 +549,11 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     /// did eight-channel bursts reach a Samsung HW-Q990F intact: every start that played as Multichannel PCM
     /// ran on `ATSAC`, every one that played as Atmos on the HDMI clock. Zappy does this stop and restart
     /// about 70 ms in; the clock then stays on HDMI for every later start, ours included, until the HDMI device
-    /// is rebuilt (an Apple TV restart, the soundbar power-cycled). Zappy's timing: the rate set, Remote IO started
-    /// about 110 ms later, stopped about 60 ms after that, started again about 25 ms later. A restart 200 ms in
-    /// and 2.4 s after the rate change came back on the time-sync clock.
+    /// is rebuilt (an Apple TV restart, the soundbar power-cycled). audiomxd made the switch right after Zappy's
+    /// stop, on "media clock is <HDMI>"; the audio clock (`startMediaClock`) is the test of what registers it.
+    /// A 30 ms stop never reached the hardware; 100 ms did.
     static let clockRestartDelay = 0.06
-    static let clockRestartGap = 0.03
+    static let clockRestartGap = 0.1
 
     private func scheduleClockRestart(_ unit: AudioUnit) {
         guard channels == 8 else { return }
@@ -550,6 +569,44 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
                                + "for the HDMI clock: stop \(stopped), \(Int(Self.clockRestartGap * 1000)) ms "
                                + "stopped, start \(started)", category: .swPlayback)
             }
+        }
+    }
+
+    private func startMediaClock() {
+        var clock: CMClock?
+        let status = CMAudioClockCreate(allocator: kCFAllocatorDefault, clockOut: &clock)
+        guard status == noErr, let clock else {
+            EngineLog.emit("[RemoteIOBurst] AE#1302 TEST: audio clock not created (\(status))", category: .swPlayback)
+            return
+        }
+        var timebase: CMTimebase?
+        let tbStatus = CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: clock,
+                                                       timebaseOut: &timebase)
+        if tbStatus == noErr, let timebase {
+            CMTimebaseSetTime(timebase, time: .zero)
+            CMTimebaseSetRate(timebase, rate: 1)
+        }
+        mediaClock = clock
+        mediaTimebase = timebase
+        let now = CMClockGetTime(clock).seconds
+        EngineLog.emit("[RemoteIOBurst] AE#1302 TEST: audio clock on the output, now \(String(format: "%.3f", now)) s, "
+                       + "timebase \(tbStatus == noErr ? "running" : "not made (\(tbStatus))")", category: .swPlayback)
+    }
+
+    private func stopMediaClock() {
+        guard let clock = mediaClock else { return }
+        if let timebase = mediaTimebase { CMTimebaseSetRate(timebase, rate: 0) }
+        EngineLog.emit("[RemoteIOBurst] AE#1302 TEST: audio clock released at \(String(format: "%.3f", CMClockGetTime(clock).seconds)) s",
+                       category: .swPlayback)
+        mediaTimebase = nil
+        mediaClock = nil
+    }
+
+    private func restoreRate() {
+        guard let rate = restoredRate else { return }
+        restoredRate = nil
+        do { try AVAudioSession.sharedInstance().setPreferredSampleRate(rate) } catch {
+            EngineLog.emit("[RemoteIOBurst] sample rate preference not handed back (\(rate)): \(error)", category: .swPlayback)
         }
     }
 
@@ -574,7 +631,9 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         AudioOutputUnitStop(unit)
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
+        stopMediaClock()
         restoreMode()
+        restoreRate()
         os_unfair_lock_lock(lock)
         let snapshot = snapshotLocked()
         os_unfair_lock_unlock(lock)
