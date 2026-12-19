@@ -369,7 +369,6 @@ final class AudioOutput: @unchecked Sendable {
         burstOutput = built
         applyVolumeLocked()
     }
-    }
 
     /// TEST (AE#1302): the renderer back on the synchronizer. Called with `lock` held.
     private func reattachRendererLocked() {
