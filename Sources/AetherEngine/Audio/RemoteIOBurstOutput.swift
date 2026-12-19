@@ -449,20 +449,24 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     // MARK: - Remote IO
 
     private func start() -> Bool {
-        // AE#1302: Zappy's eight-channel Remote IO runs in the default session mode. Movie playback makes the
-        // session eligible for dialogue enhancement, which adds a processor to the mix.
+        // TEST (AE#1302): Zappy's session order, captured in audiomxd before its working eight-channel start:
+        // deactivate, set category and the default mode, ask for the rate and channel count, activate, and
+        // only then create Remote IO. Ours was active since the renderer's start, in movie playback.
         let session = AVAudioSession.sharedInstance()
         let before = session.mode
-        if before != .default {
-            do {
-                try session.setMode(.default)
-                restoredMode = before
-            } catch {
-                EngineLog.emit("[RemoteIOBurst] session mode stays \(before.rawValue): \(error)", category: .swPlayback)
-            }
+        var steps: [String] = []
+        func step(_ name: String, _ body: () throws -> Void) {
+            do { try body(); steps.append(name) } catch { steps.append("\(name) FAILED (\(error.localizedDescription))") }
         }
-        EngineLog.emit("[RemoteIOBurst] session mode \(session.mode.rawValue) (was \(before.rawValue))",
-                       category: .swPlayback)
+        step("deactivate") { try session.setActive(false) }
+        step("category") { try session.setCategory(.playback, mode: .default, policy: .longFormAudio) }
+        step("rate") { try session.setPreferredSampleRate(sampleRate) }
+        step("channels") { try session.setPreferredOutputNumberOfChannels(channels) }
+        step("activate") { try session.setActive(true) }
+        if before != .default { restoredMode = before }
+        EngineLog.emit("[RemoteIOBurst] TEST Zappy's session order: \(steps.joined(separator: ", ")); now mode "
+                       + "\(session.mode.rawValue) (was \(before.rawValue)), \(Int(session.sampleRate)) Hz, "
+                       + "\(session.outputNumberOfChannels) ch", category: .swPlayback)
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -507,6 +511,17 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             return false
         }
         self.unit = unit
+        // TEST (AE#1302): Zappy starts Remote IO, stops it about 175 ms later and starts it again 10 ms after
+        // that, then plays on. Copied as is.
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.175) { [weak self] in
+            guard let self, let current = self.unit, current == unit else { return }
+            AudioOutputUnitStop(current)
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.010) { [weak self] in
+                guard let self, let again = self.unit, again == unit else { return }
+                let status = AudioOutputUnitStart(again)
+                EngineLog.emit("[RemoteIOBurst] TEST second start, as Zappy (status \(status))", category: .swPlayback)
+            }
+        }
         return true
     }
 
