@@ -579,6 +579,18 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     /// running and nothing was picked again. Here nothing of ours plays yet. Leaves the preferred rate as found.
     static func primeHDMIClock(sampleRate: Double) {
         let session = AVAudioSession.sharedInstance()
+        // AE#1302: Zappy sets `supportsMultichannelContent` (MX `BestAvailableContentType`) to true right before
+        // each passthrough start and to false when it stops; its first Remote IO stop after that set is where
+        // audiomxd logged "media clock is <HDMI>". Our engine sets it once, at configuration. Here it goes
+        // false and back to true, so the session reports a fresh change to multichannel content before the stop.
+        var contentNote = "multichannel content "
+        do {
+            try session.setSupportsMultichannelContent(false)
+            try session.setSupportsMultichannelContent(true)
+            contentNote += "set again (\(session.supportsMultichannelContent))"
+        } catch {
+            contentNote += "refused: \(error)"
+        }
         let found = session.preferredSampleRate
         do { try session.setPreferredSampleRate(sampleRate) } catch {
             EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
@@ -630,7 +642,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         do { try session.setPreferredSampleRate(found) } catch {
             notes.append("rate not handed back (\(error))")
         }
-        EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(Int(session.sampleRate)) Hz after \(Int(waited * 1000)) ms, "
+        EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(contentNote), \(Int(session.sampleRate)) Hz after \(Int(waited * 1000)) ms, "
                        + "silence for \(Int(primerPlaySeconds * 1000)) ms, \(notes.joined(separator: ", ")), "
                        + "then \(Int(primerStoppedSeconds * 1000)) ms stopped", category: .swPlayback)
     }
