@@ -108,8 +108,20 @@ enum BitstreamOutput {
         savedRate.withLock { saved in
             if saved == nil { saved = session.preferredSampleRate }
         }
-        do { try session.setPreferredSampleRate(Double(transport.sampleRate)) } catch {
-            EngineLog.emit("[Passthrough] sample rate \(transport.sampleRate) refused: \(error)", category: .engine)
+        // TEST (AE#1302): eight-channel bursts leave the rate alone here. Remote IO asks for it right before
+        // it starts, on the first burst, so the first 192 kHz the receiver sees is the bursts themselves, not the
+        // seconds of silence this wait used to put there. After an Apple TV restart the Samsung HW-Q990F
+        // seems to decide on that first 192 kHz stream and keep the decision: our silent start left it on
+        // Multichannel PCM for every later start of ours, Zappy's start (bursts at once) on bitstream.
+        let rateAtRemoteIO = transport.channels == 8 && RemoteIOBurstOutput.takes(channels: 8)
+        if rateAtRemoteIO {
+            EngineLog.emit("[Passthrough] AE#1302 TEST: \(transport.sampleRate) Hz left to Remote IO's start; "
+                           + "the output stays at \(Int(session.sampleRate.rounded())) Hz until the first burst",
+                           category: .engine)
+        } else {
+            do { try session.setPreferredSampleRate(Double(transport.sampleRate)) } catch {
+                EngineLog.emit("[Passthrough] sample rate \(transport.sampleRate) refused: \(error)", category: .engine)
+            }
         }
         // TrueHD's transport: eight channels, asked after the rate (the order that landed 8 at 192 kHz).
         // Two-channel bursts keep no preference at all (`clearChannelPreference`).
@@ -122,7 +134,7 @@ enum BitstreamOutput {
         try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
         let rate = Int(session.sampleRate.rounded())
         let channels = session.outputNumberOfChannels
-        let ready = rate == transport.sampleRate && channels >= transport.channels
+        let ready = (rateAtRemoteIO || rate == transport.sampleRate) && channels >= transport.channels
         EngineLog.emit(
             "[Passthrough] output \(ready ? "ready" : "NOT ready") in \(Int(Date().timeIntervalSince(started) * 1000))ms: "
             + "rate \(rate) channels \(channels) (asked \(transport)) ports \(session.currentRoute.outputs.map(\.portName))",

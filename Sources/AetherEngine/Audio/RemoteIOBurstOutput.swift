@@ -466,7 +466,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // deactivate, set category and the default mode, ask for the rate and channel count, activate, and
         // only then create Remote IO. Ours was active since the renderer's start, in movie playback.
         let session = AVAudioSession.sharedInstance()
-        if channels == 8 { Self.playPCMPrimer(session: session) }
+        // The PCM primer (playPCMPrimer) is off: it did not unlock the bursts.
         let before = session.mode
         var steps: [String] = []
         func step(_ name: String, _ body: () throws -> Void) {
@@ -477,6 +477,14 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         step("rate") { try session.setPreferredSampleRate(sampleRate) }
         step("channels") { try session.setPreferredOutputNumberOfChannels(channels) }
         step("activate") { try session.setActive(true) }
+        // TEST (AE#1302): the rate is now asked for here first (not in prepare), so wait for it to land before
+        // Remote IO reads the hardware format; anything else is a mismatch and the bursts go nowhere useful.
+        var rateWait = 0.0
+        while session.sampleRate != sampleRate, rateWait < 1.0 {
+            Thread.sleep(forTimeInterval: 0.005)
+            rateWait += 0.005
+        }
+        steps.append("rate landed after \(Int(rateWait * 1000)) ms")
         if before != .default { restoredMode = before }
         EngineLog.emit("[RemoteIOBurst] TEST Zappy's session order: \(steps.joined(separator: ", ")); now mode "
                        + "\(session.mode.rawValue) (was \(before.rawValue)), \(Int(session.sampleRate)) Hz, "
