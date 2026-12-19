@@ -466,6 +466,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // deactivate, set category and the default mode, ask for the rate and channel count, activate, and
         // only then create Remote IO. Ours was active since the renderer's start, in movie playback.
         let session = AVAudioSession.sharedInstance()
+        if channels == 8 { Self.playPCMPrimer(session: session) }
         let before = session.mode
         var steps: [String] = []
         func step(_ name: String, _ body: () throws -> Void) {
@@ -543,6 +544,71 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             }
         }
         return true
+    }
+
+    /// TEST (AE#1302): what Zappy's passthrough toggle does, the one sequence that unlocked our eight-channel
+    /// bursts on a Samsung HW-Q990F (until the Apple TV restarts): 8-channel PCM at 48 kHz playing through a
+    /// sample buffer renderer with the 7.1 layout, then straight to 192 kHz and Remote IO, about 170 ms apart.
+    /// Here: 2 s of near-silence (noise at -100 dBFS, in case all-zero is skipped somewhere) on a renderer of
+    /// its own, then `start()` goes on with Zappy's session order. Runs on the build queue, never under a lock;
+    /// the bursts meanwhile wait in the pending list, so the first ~2.5 s of the film are silent.
+    static let primerSeconds = 2.0
+
+    private static func playPCMPrimer(session: AVAudioSession) {
+        let rate = 48_000.0
+        let channels = 8
+        var notes: [String] = []
+        do { try session.setPreferredSampleRate(rate) } catch { notes.append("rate FAILED (\(error.localizedDescription))") }
+        do { try session.setPreferredOutputNumberOfChannels(channels) } catch { notes.append("channels FAILED (\(error.localizedDescription))") }
+        var waited = 0.0
+        while session.sampleRate != rate, waited < 1.0 {
+            Thread.sleep(forTimeInterval: 0.02)
+            waited += 0.02
+        }
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(4 * channels), mFramesPerPacket: 1, mBytesPerFrame: UInt32(4 * channels),
+            mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_MPEG_7_1_C
+        var made: CMAudioFormatDescription?
+        let status = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: MemoryLayout<AudioChannelLayout>.size,
+            layout: &layout, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &made)
+        guard status == noErr, let format = made else {
+            EngineLog.emit("[RemoteIOBurst] TEST PCM primer skipped: no format (\(status))", category: .swPlayback)
+            return
+        }
+        let renderer = AVSampleBufferAudioRenderer()
+        let synchronizer = AVSampleBufferRenderSynchronizer()
+        synchronizer.addRenderer(renderer)
+        let framesPerBuffer = 4_800
+        let buffers = Int(((primerSeconds + 0.5) * rate) / Double(framesPerBuffer))
+        var samples = [Float](repeating: 0, count: framesPerBuffer * channels)
+        for index in 0..<buffers {
+            for i in samples.indices { samples[i] = Float.random(in: -1e-5...1e-5) }
+            let time = CMTime(value: CMTimeValue(index * framesPerBuffer), timescale: CMTimeScale(rate))
+            let buffer = samples.withUnsafeBytes {
+                AudioSampleBuffers.make(bytes: $0, time: time, formatDescription: format,
+                                        sampleCount: framesPerBuffer, compressedPacket: false)
+            }
+            if let buffer { renderer.enqueue(buffer) }
+        }
+        synchronizer.setRate(1, time: .zero)
+        Thread.sleep(forTimeInterval: primerSeconds)
+        let played = synchronizer.currentTime().seconds
+        let rendererState = renderer.status == .failed
+            ? "failed (\(renderer.error?.localizedDescription ?? "?"))" : "status \(renderer.status.rawValue)"
+        synchronizer.setRate(0, time: .invalid)
+        renderer.stopRequestingMediaData()
+        renderer.flush()
+        synchronizer.removeRenderer(renderer, at: .invalid, completionHandler: nil)
+        EngineLog.emit("[RemoteIOBurst] TEST PCM primer: 8 ch 48 kHz 7.1 played \(String(format: "%.2f", played)) s, "
+                       + "session \(Int(session.sampleRate)) Hz \(session.outputNumberOfChannels) ch after "
+                       + "\(String(format: "%.2f", waited)) s, renderer \(rendererState)"
+                       + (notes.isEmpty ? "" : ", " + notes.joined(separator: ", "))
+                       + "; now straight to 192 kHz and Remote IO", category: .swPlayback)
     }
 
     private static func setHDMIOrderLayout(on unit: AudioUnit) -> OSStatus {
