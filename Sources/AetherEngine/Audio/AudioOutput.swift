@@ -270,6 +270,9 @@ final class AudioOutput: @unchecked Sendable {
     private var burstOutputRetired = false
     /// Remote IO could not be built; the renderer carries the bursts as before.
     private var burstOutputFailed = false
+    /// TEST (AE#1302): the renderer is off the synchronizer while eight-channel Remote IO plays; the clock
+    /// then runs on host time. Guarded by `lock`.
+    private var rendererDetached = false
 
     /// Called with `lock` held, for every burst buffer the renderer gets.
     private func mirrorBurstLocked(_ buffer: CMSampleBuffer) {
@@ -292,6 +295,18 @@ final class AudioOutput: @unchecked Sendable {
         let rate = asbd.mSampleRate
         let timebase = synchronizer.timebase
         let latency = AudioRouteDescription.routeCache.outputLatency ?? 0
+        // TEST (AE#1302): the renderer leaves the synchronizer at the first eight-channel burst, before Remote IO
+        // is even built, so it never plays anything (not even an empty queue) and Remote IO is the only client in
+        // the mix, as in Zappy. The clock then runs on host time, which drifts from the audio device over a long
+        // play. Back on the synchronizer if Remote IO cannot be built or is lost.
+        if channels == 8, !rendererDetached {
+            let at = synchronizer.currentTime()
+            synchronizer.removeRenderer(renderer, at: .invalid, completionHandler: nil)
+            renderer.flush()
+            rendererDetached = true
+            EngineLog.emit("[AudioOutput] AE#1302 TEST: renderer off the synchronizer at the first burst, "
+                           + "\(String(format: "%.3f", at.seconds)) s; the clock runs on host time", category: .swPlayback)
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let built = RemoteIOBurstOutput(channels: channels, sampleRate: rate, timebase: timebase,
                                             outputLatency: latency)
@@ -343,6 +358,7 @@ final class AudioOutput: @unchecked Sendable {
             built?.stop()
             if built == nil {
                 burstOutputFailed = true
+                reattachRendererLocked()
                 EngineLog.emit("[AudioOutput] AE#1302 Remote IO did not start; the bursts stay on the renderer",
                                category: .swPlayback)
             }
@@ -353,6 +369,15 @@ final class AudioOutput: @unchecked Sendable {
         burstOutput = built
         applyVolumeLocked()
     }
+    }
+
+    /// TEST (AE#1302): the renderer back on the synchronizer. Called with `lock` held.
+    private func reattachRendererLocked() {
+        guard rendererDetached else { return }
+        rendererDetached = false
+        synchronizer.addRenderer(renderer)
+        EngineLog.emit("[AudioOutput] AE#1302 TEST: renderer back on the synchronizer", category: .swPlayback)
+    }
 
     /// Remote IO went away under the session: the renderer plays the bursts again, unmuted.
     private func dropBurstOutput() {
@@ -360,6 +385,7 @@ final class AudioOutput: @unchecked Sendable {
         let dropped = burstOutput
         burstOutput = nil
         burstOutputRetired = true
+        reattachRendererLocked()
         applyVolumeLocked()
         lock.unlock()
         dropped?.stop()
