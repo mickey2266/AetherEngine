@@ -1135,6 +1135,9 @@ extension AetherEngine {
         // claimed it was the table the format clamp had used; two reads of a property that answers at call
         // time are not one table. Measured 203 ms apart on a device, they disagreed, and an HDR10+ title
         // whose load had read `dv=true` was served media-direct with its master withheld.
+        // AE#1260: measured here, before the session builds an init, when the host asked for it.
+        let declaredPictureArea = try await declaredPictureAreaForNativeLoad(
+            isLive: isLive, demuxer: preopenedDemuxer, generation: generation)
         let session = HLSVideoEngine(
             url: url,
             sourceHTTPHeaders: sourceHTTPHeaders,
@@ -1156,7 +1159,7 @@ extension AetherEngine {
             foldsDolbyVisionFEL: loadedOptions.foldsDolbyVisionFEL,
             panelPresentsHDR: panelPresentsHDR,
             stereoPresentation: loadedOptions.stereoPresentation,
-            declaredPictureArea: loadedOptions.declaredPictureArea,
+            declaredPictureArea: declaredPictureArea,
             isLiveSession: isLive,
             dvrWindowSeconds: dvrWindowSeconds,
             // AE#195/#208: the session resolves the cut target and enables the bounded first-manifest
@@ -1912,6 +1915,12 @@ extension AetherEngine {
                 // for the item (reset only by load()), so a later backward-seek wedge (#93) still trips.
                 if status == .playing { self.hasRenderedFirstFrameMirror.set(true) }
                 // Reconcile state with external transport commands (AVKit bar, Control Center, hardware button); without this togglePlayPause() is a no-op (swallowed press). .waitingToPlayAtSpecifiedRate maps to .playing so the icon doesn't flicker on rebuffer.
+                if status == .paused { self.pendingLiveCatchUp = nil }
+                // A fresh item reports .paused while it loads with the intent still to play, so only
+                // a pause the viewer made (AVKit bar, Control Center) drops an outage swap's mark.
+                if status == .paused, host?.transportIntentIsPlaying == false {
+                    self.liveCatchUpAfterOutageSwap = nil
+                }
                 // isBuffering only once playback has started (not during initial load spin-up).
                 let startedPlaying = self.state == .playing || self.state == .paused
                 self.isBuffering = startedPlaying
@@ -2250,9 +2259,25 @@ extension AetherEngine {
         // about 20 s on tvOS (-16839, measured in the simulator) and failed every cushion a 1x origin
         // could not fill in that time. The gate is the same one the request would have waited on, so
         // the request is then answered at once.
+        // An initial join also holds that first window while a connect backlog is still landing. Its
+        // mount seek then waits for the first playlist the item loads, the one AVPlayer places the item
+        // against: a playlist that holds the backlog leaves the item to AVPlayer, any other gets the
+        // seek to its head (see `LiveReloadPolicy.skipInitialSeek`).
+        var defersLiveMountSeek = false
         if isLive, let provider = nativeVideoSession?.provider {
+            if LiveReloadPolicy.holdsFirstServeForConnectBacklog(
+                isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition) {
+                defersLiveMountSeek = provider.armConnectBacklogHold()
+            }
             await Self.awaitFirstLiveWindow(provider)
             try checkLoadCurrent(generation)
+            if defersLiveMountSeek {
+                provider.requestFirstLiveWindowPlacement { [weak self] placement in
+                    Task { @MainActor [weak self] in
+                        self?.settleLiveJoinMountSeek(placement, expectedGeneration: generation)
+                    }
+                }
+            }
         }
         // AE#158: consume-and-reset so only the load() that armed the handover swaps in place; audio-switch
         // and recovery reloads keep their own contracts.
@@ -2266,8 +2291,8 @@ extension AetherEngine {
         host.load(url: playbackURL,
                   startPosition: startPosition,
                   perFrameHDR: true,
-                  skipInitialSeek: LiveReloadPolicy.skipInitialSeek(
-                      isLive: isLive, isRejoin: liveRejoin),
+                  skipInitialSeek: LiveReloadPolicy.skipInitialSeek(isLive: isLive, isRejoin: liveRejoin),
+                  defersLiveMountSeek: defersLiveMountSeek,
                   inPlaceSwap: inPlaceHandover,
                   diagnosticContext: loadedOptions.sourceDiagnosticsContext,
                   contract: .init(
@@ -2295,6 +2320,24 @@ extension AetherEngine {
         // half of the exchange no log has ever carried.
         logAudibleReadback(host: host)
         armAudioMenuPicks(host: host)
+    }
+
+    /// Settles the mount seek a live join left to its first playlist, once that playlist has been
+    /// served: no seek when AVPlayer places the item past the playlist's head, the seek to the head
+    /// otherwise. A superseded load, or an item already replaced, has nothing left to settle.
+    func settleLiveJoinMountSeek(_ placement: FirstLiveWindowPlacement, expectedGeneration generation: UInt64) {
+        guard loadGeneration == generation, let host = nativeHost,
+              let seeked = host.settleDeferredLiveMountSeek(seeksToWindowHead: !placement.joinsPastHead)
+        else { return }
+        let holdBack = placement.holdBackMilliseconds
+            .map { "holdback " + LiveEdgePolicy.seconds(Double($0) / 1000) + "s" } ?? "served as finite"
+        EngineLog.emit(
+            "[AetherEngine] live join: first playlist \(placement.entryCount) segments / "
+            + "\(LiveEdgePolicy.seconds(Double(placement.listedMilliseconds) / 1000))s, \(holdBack): "
+            + (seeked ? "seek to the window head"
+               : placement.joinsPastHead ? "AVPlayer places the item (no seek to the window head)"
+               : "the item was ready at the window head (no seek)"),
+            category: .session)
     }
 
     /// The active audio track's channel count from the published track list, nil when unknown.
@@ -2343,8 +2386,10 @@ extension AetherEngine {
             let transport = codec.transport(sourceSampleRate: sourceRate)
             let generation = loadGeneration
             bitstreamPrepareInFlight = true
+            if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
             let ready = await BitstreamOutput.prepare(transport) { [weak self] in self?.loadGeneration == generation }
             bitstreamPrepareInFlight = false
+            if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
             // Mid-session (an interruption's end) a host may already send; the owed reconcile stops it
             // when the session no longer runs at its rate.
             defer { if bitstreamReconcileOwed || !ready { reconcileBitstreamRoute(reason: "session reactivated") } }
@@ -2374,6 +2419,7 @@ extension AetherEngine {
               (desiredRate ?? 1) == 1, bitstreamPolicyRouteIsHDMI,
               !(bitstreamContinuousAudio ?? BitstreamOutput.reportsMoreThanEightChannels) else { return .off }
         return BitstreamPassthroughPolicy(enabled: true, lossless: loadedOptions.audioBitstreamPassthroughLossless,
+                                          dtsHDOverHighBitRate: BitstreamPassthroughPolicy.dtsHDOverHighBitRateRequested,
                                           checkedTransports: bitstreamCheckedTransports)
     }
 
@@ -2409,7 +2455,14 @@ extension AetherEngine {
         guard let codec else { return }
         let transport = codec.transport(sourceSampleRate: sourceSampleRate)
         guard transport.channels > 2, bitstreamCheckedTransports[transport] == nil else { return }
+        if BitstreamOutput.wideTransportsBarred {
+            bitstreamCheckedTransports[transport] = false
+            EngineLog.emit("[Passthrough] \(codec) decodes: eight channels are barred since the audio server "
+                           + "was reset under them", category: .engine)
+            return
+        }
         #if os(tvOS)
+        bitstreamWideTransportTouchedAt = Date()
         let result = OSAllocatedUnfairLock(initialState: false)
         await performRendererAudioSessionActivation {
             let granted = BitstreamOutput.grants(channels: transport.channels)
@@ -2658,6 +2711,13 @@ extension AetherEngine {
             Task { @MainActor in
                 guard let self, let host, self.softwareHost === host else { return }
                 self.decodedVideoFormat = format
+            }
+        }
+        host.onHardwareVideoDecodeChange = { [weak self, weak host] in
+            Task { @MainActor in
+                guard let self, let host, self.softwareHost === host else { return }
+                self.activeVideoDecoder = Self.videoDecoderLabel(
+                    codecID: self.lastDetectedVideoCodec, isSoftware: !host.usesHardwareVideoDecoder)
             }
         }
         host.onClockHoldTransition = { [weak self, weak host] transition in

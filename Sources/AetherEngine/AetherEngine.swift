@@ -100,7 +100,15 @@ public final class AetherEngine: ObservableObject {
     /// Always false during initial load spin-up (`state == .loading`). On the AVPlayer paths a wait
     /// AVPlayer spends evaluating its buffering rate (every resume from pause) does not count.
     @Published public internal(set) var isBuffering: Bool = false {
-        didSet { recomputePlaybackPhase() }
+        didSet {
+            // Decide at the start of the wait. By the time it ends a seek that
+            // caused it can have landed, making that seek arm another one.
+            if isBuffering, !oldValue, shouldCatchUpLive, let host = nativeHost,
+               host.hasEverPlayed, !host.seekInFlight, !isSeeking, liveStallStartsAtEdge() {
+                pendingLiveCatchUp = (host.itemGeneration, currentSeekGeneration, currentTime, .stall)
+            }
+            recomputePlaybackPhase()
+        }
     }
 
     /// How far a mid-playback rebuffer is from resuming (AE#1168). Non-nil exactly while `playbackPhase`
@@ -1287,6 +1295,7 @@ public final class AetherEngine: ObservableObject {
             updatePictureInPictureTracking()
             #endif
             updatePictureFit()
+            refreshUpscaleWindowRequest()
             nativeHost?.pictureInPictureActive = pictureInPictureActive
             // SW-PiP Phase C: flip the frame compositor with the PiP state so subtitles appear in the
             // window and never double-draw under the fullscreen host overlay.
@@ -1684,6 +1693,14 @@ public final class AetherEngine: ObservableObject {
     func noteMediaServicesReset(lost: Bool) {
         mediaServicesResetPending = true
         dropAtmosOutputActivator()
+        // AE#1302: on tvOS 27.4 beta the audio server crashed in its resampler as soon as the session ran
+        // eight channels at 192 kHz, with no audio played at all. A reset while this load holds that
+        // transport keeps every later load off it, so a retry cannot crash it again.
+        let sendsWide = sessionSendsBitstream && (bitstreamPassthroughCodec()?.codec.channels ?? 0) > 2
+        let setUpWide = bitstreamWideTransportTouchedAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+        if sendsWide || setUpWide {
+            BitstreamOutput.barWideTransports()
+        }
         EngineLog.emit(
             "[AetherEngine] #597 media services were \(lost ? "lost" : "reset"): every audio and "
             + "video object this process holds is invalid, so the next load builds fresh native and "
@@ -2247,8 +2264,7 @@ public final class AetherEngine: ObservableObject {
         return true
     }
 
-    /// AE#444 follow-up (Sodalite#104): fires when a resume found the playhead outside the DVR window
-    /// and moved it forward.
+    /// Fires when a resume moves forward after a pause (AE#444) or live-only stall (AE#1304).
     ///
     /// The clamp itself has been right since AE#444 and is the only sane thing to do: a session paused
     /// for longer than its own buffer depth has had the position it was parked on evicted by the
@@ -2314,11 +2330,39 @@ public final class AetherEngine: ObservableObject {
     public func setFillPictureArea(_ area: CGRect?, scaling: PictureScaling = .cover, animated: Bool = false) {
         let scaling = area == nil ? .cover : scaling
         guard area != fillPictureArea || scaling != fillPictureScaling else { return }
+        let shownBefore = visibleFillArea
         fillPictureArea = area
         fillPictureScaling = scaling
         applyEffectiveVideoGravity()
+        // A zoom that reveals more of the picture while windowed frames play would show black where the
+        // window ends until the wider frames arrive: those are asked for first, and the zoom follows them.
+        if upscaleWindowInFlight, !shownBefore.insetBy(dx: -0.001, dy: -0.001).contains(visibleFillArea) {
+            refreshUpscaleWindowRequest()
+            deferFillTransform(animated: animated)
+            // Paused, no frame comes until play: one is decoded again in place, as the stage now cuts it.
+            if state == .paused, !loadedOptions.isLive {
+                Task { @MainActor [weak self] in
+                    guard let self, self.state == .paused else { return }
+                    await self.seek(to: self.currentTime, exact: true)
+                }
+            }
+            return
+        }
         refreshFillTransform(animated: animated)
+        refreshUpscaleWindowRequest(afterAnimation: animated)
     }
+
+    /// The upscaler's window follows the zoom (Sodalite#118 follow-up); see `AetherEngine+UpscaleWindow`.
+    /// Bumped by every new request, so a delayed one that was overtaken is dropped.
+    var upscaleWindowRequestGeneration = 0
+    /// The loop that lays the software layer out to each frame's window on time, while transitions wait.
+    var upscaleWindowPresentationTask: Task<Void, Never>?
+    /// The last view pixel size a request was made for, so a layout pass that changed nothing is quiet.
+    var upscaleWindowViewPixels: CGSize?
+    /// A zoom change held until the frames it needs are on the layer, with whether it animates.
+    var deferredFillTransform: (animated: Bool, generation: Int)?
+    /// The running stage was last asked for a window (`sendUpscaleWindowRequest`).
+    var upscaleWindowRequested = false
 
     /// `.resizeAspect` while a fill area zooms the picture, the host's gravity otherwise.
     var effectiveVideoGravity: AVLayerVideoGravity { fillPictureArea == nil ? _videoGravity : .resizeAspect }
@@ -2349,6 +2393,13 @@ public final class AetherEngine: ObservableObject {
     @Published public private(set) var declaredCleanAperture: CGRect? = nil {
         didSet { if oldValue != declaredCleanAperture, fillPictureArea != nil { refreshFillTransform() } }
     }
+
+    /// What the load's picture area survey found (`LoadOptions.declaresDetectedPictureArea`, AE#1260):
+    /// `.settled` with the area, which a full frame means has no bars, or `.unsettled` when the evidence
+    /// was too thin within the budget. nil when no survey ran for this source. A host can cache it per
+    /// file and pass a settled area as `declaredPictureArea` next time, which skips the survey. Reset by
+    /// every `load`; a reload of the same source keeps it and declares the same box again.
+    @Published public internal(set) var detectedPictureArea: PictureAreaDetection? = nil
 
     /// `fillPictureArea` in the coordinates of the picture the bound view presents. Under a declared
     /// clean aperture AVPlayer already shows only that part, so the host's full-frame area is moved
@@ -2674,6 +2725,11 @@ public final class AetherEngine: ObservableObject {
         } else if let host = softwareHost {
             view.attachOverlay(nil)
             view.attach(host.displayLayer)
+            // The view starts out on the whole frame; a windowed frame on screen needs its window now, as
+            // the next transition may be a zoom change away.
+            if case let .some(window) = host.displayedUpscaleWindow {
+                view.setPresentedWindow(window)
+            }
         }
     }
 
@@ -2737,6 +2793,15 @@ public final class AetherEngine: ObservableObject {
     /// AE#446 round 2: polls for the source coming back after a window was closed with ENDLIST.
     /// Cancelled on stop; see `handleLiveOutageWindowExhausted`.
     var liveOutageResumeWatcher: Task<Void, Never>?
+    /// AE#1304: one catch-up armed for the item under the host, see `catchUpAfterLiveStall`.
+    var pendingLiveCatchUp: (item: Int, seek: UInt64, held: Double, cause: LiveResumeClamp.Cause)?
+    /// AE#1304: an outage swap that carried the held place, because the backlog had not landed when
+    /// it was decided. The swap fires on the first segment the source cuts again, and the rest of a
+    /// burst lands tens of milliseconds later (measured: decision at 12:00:20.325, ten segments cut
+    /// from .360 to .377), so the fresh item gets the stall's catch-up once it plays.
+    /// `seek` is the generation at the swap. The swap's AE#454 fallback seek may replay once on top
+    /// of it; any further seek is the viewer's and retires the mark.
+    var liveCatchUpAfterOutageSwap: (item: Int, seek: UInt64, held: Double)?
     /// AE#446 round 3: the source read behind that poll has been given up, so the poll cannot come
     /// true. Set when the engine hands the session to the host; cleared with the session.
     var liveOutageSourceGivenUp = false
@@ -3224,6 +3289,9 @@ public final class AetherEngine: ObservableObject {
     /// (`checkBitstreamTransport`, `BitstreamOutput.prepare`). Cleared with every load, since the route
     /// can change between.
     var bitstreamCheckedTransports: [BitstreamTransport: Bool] = [:]
+    /// When this engine last asked tvOS for an eight-channel transport or prepared one. A media services
+    /// reset within 10 s of it counts as one under that transport, even before a burst went out.
+    var bitstreamWideTransportTouchedAt: Date?
     /// This load's ruling on Continuous Audio Connection, nil until made (`resolveBitstreamContinuousAudio`).
     var bitstreamContinuousAudio: Bool?
     var bitstreamContinuousAudioCheckRunning = false
@@ -4484,22 +4552,41 @@ public final class AetherEngine: ObservableObject {
             return true
         }
         if session.liveOutageProductionResumed {
-            // The place to come back to, decided BEFORE the swap. It cannot be left to
-            // `LiveReloadPolicy.recoveryRejoinPosition`, which reads how far behind live the item was:
-            // a window closed with ENDLIST is a finite asset whose seekable end IS the playhead, so that
-            // distance reads zero and the rejoin aims at the edge. Measured doing exactly that, and it
-            // discards the rewind the viewer just spent the whole outage keeping.
+            // ENDLIST makes the old item's edge the held frame. Only the producer
+            // can say how much new media is available before we replace that item.
+            // AE#446 measured recoveryRejoinPosition reading zero distance here,
+            // joining the edge and discarding the rewind the viewer had kept.
+            // When fresh media clears HOLD-BACK plus one segment past the held frame, drop
+            // the override so AVPlayer joins the latest edge minus HOLD-BACK on load instead
+            // of pinning a mid-burst snapshot. It joins at a segment start, at most one
+            // segment before the target, so that margin is what keeps it from replaying.
+            // Otherwise keep the held frame so DVR, opt-out and short outages never seek
+            // backward.
             let heldPosition = currentTime
+            let catchUpTarget = liveCatchUpTarget(after: heldPosition)
+            let overridePosition: Double? = catchUpTarget == nil && heldPosition > 0 ? heldPosition : nil
             EngineLog.emit(
                 "[AetherEngine] #446 the window ran out and the source is delivering again; swapping "
-                + "the item so the session is live once more, at \(String(format: "%.2f", heldPosition))s, "
-                + "the place it held",
+                + (catchUpTarget.map {
+                    "the item to the live edge (target \(String(format: "%.2f", $0))s, held \(String(format: "%.2f", heldPosition))s)"
+                } ?? "the item at \(String(format: "%.2f", heldPosition))s, the place it held"),
                 category: .engine)
             session.clearLiveOutageEndlist()
             liveRejoinAuditUntil = Date().addingTimeInterval(20)
             liveRejoinAuditLastEmit = nil
+            let oldItem = nativeHost?.itemGeneration
             reloadStalledConsumerItem(position: heldPosition, allowPausedConsumer: true,
-                                      liveRejoinOverride: heldPosition > 0 ? heldPosition : nil)
+                                      liveRejoinOverride: overridePosition)
+            if let host = nativeHost, host.itemGeneration != oldItem {
+                if let catchUpTarget {
+                    // The new playlist can grow during the swap. Report the target at
+                    // hand-off, just as the pause clamp reports its requested position.
+                    liveResumeClamped.send(LiveResumeClamp(
+                        skippedSeconds: catchUpTarget - heldPosition, behindLiveSeconds: 0, cause: .outage))
+                } else if shouldCatchUpLive {
+                    liveCatchUpAfterOutageSwap = (host.itemGeneration, currentSeekGeneration, heldPosition)
+                }
+            }
             return true
         }
         guard liveOutageResumeWatcher == nil else { return true }
@@ -5857,6 +5944,8 @@ public final class AetherEngine: ObservableObject {
         }
         loadedURL = url
         loadedOptions = options
+        // AE#1260: a rebuild of the same source declares the box the first session showed.
+        if !loadKeepsDynamicRange { detectedPictureArea = nil }
         bitstreamCheckedTransports = [:]
         bitstreamContinuousAudio = nil
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
@@ -7828,6 +7917,8 @@ public final class AetherEngine: ObservableObject {
         userPauseCount &+= 1
         // AE#1288: the next item, still preparing, then starts paused.
         _ = noteTransportDuringEndOfItemWait(playing: false)
+        pendingLiveCatchUp = nil
+        liveCatchUpAfterOutageSwap = nil
         activeTransportHost?.pause()
         isBuffering = false
         // Paused while backgrounded: the background funnel decides (audit LIF-R201). From `.playing`
@@ -10803,6 +10894,8 @@ public final class AetherEngine: ObservableObject {
         liveOutageResumeWatcher?.cancel()
         liveOutageResumeWatcher = nil
         liveOutageSourceGivenUp = false
+        pendingLiveCatchUp = nil
+        liveCatchUpAfterOutageSwap = nil
         liveReloadWatchdogTask?.cancel()
         liveReloadWatchdogTask = nil
         // Audit CORE-1: the #65/#93 recovery rungs belong to the session being torn down. Left
@@ -10916,7 +11009,7 @@ public final class AetherEngine: ObservableObject {
         for entry in scrubThumbs {
             Task { await entry.extractor.shutdown() }
         }
-        scrubToneMapper.reset()
+        scrubToneMapper.resetInBackground()
 
         softwareCancellables.removeAll()
         stopNowPlayingPublisher(clearCard: false)
@@ -11116,19 +11209,32 @@ public final class AetherEngine: ObservableObject {
     }
 }
 
-/// AE#444 follow-up (Sodalite#104): what a resume after a long pause had to do, for a host that wants
-/// to say so.
+/// How far a resume moved after a pause or a live-only interruption.
 public struct LiveResumeClamp: Sendable, Equatable {
-    /// Seconds the playhead was moved FORWARD: the content the sliding window took while the session
-    /// was paused, which is what the viewer does not get to see.
+    /// Seconds skipped by the resume. An outage swap reports the target at hand-off,
+    /// before the replacement item chooses its starting segment.
     public let skippedSeconds: Double
     /// How far behind the live edge the resumed position is. Zero when the clamp was an edge snap,
     /// which is what a live-only session with no DVR window gets.
     public let behindLiveSeconds: Double
 
-    public init(skippedSeconds: Double, behindLiveSeconds: Double) {
+    /// Why the resume moved (AE#1304). A host that words its notice after a pause ("the pause
+    /// outlasted the buffer") reads this, since a stall or an outage moves a viewer who never paused.
+    public let cause: Cause
+
+    public enum Cause: Sendable, Equatable {
+        /// Play after a pause found the position outside the window (AE#444).
+        case pause
+        /// A live-only session caught up after the source ran dry and handed over a backlog.
+        case stall
+        /// A live-only session caught up when a window closed by a source outage was replaced.
+        case outage
+    }
+
+    public init(skippedSeconds: Double, behindLiveSeconds: Double, cause: Cause = .pause) {
         self.skippedSeconds = skippedSeconds
         self.behindLiveSeconds = behindLiveSeconds
+        self.cause = cause
     }
 }
 
