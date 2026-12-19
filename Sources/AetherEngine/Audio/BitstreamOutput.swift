@@ -113,11 +113,12 @@ enum BitstreamOutput {
         }
         // TrueHD's transport: eight channels, asked after the rate (the order that landed 8 at 192 kHz).
         // Two-channel bursts keep no preference at all (`clearChannelPreference`).
+        // AE#1302: no channel preference for eight channels either, as Zappy runs. A preference of 2 turned
+        // two-channel bursts into "PCM 2.0" on Sonos; the link already runs at eight with none asked, and
+        // `grants(channels:)` has checked that it can.
         if transport.channels > 2 {
-            ChannelPreferenceLedger.shared.noteBeforeWrite(preferredNow: session.preferredOutputNumberOfChannels)
-            do { try session.setPreferredOutputNumberOfChannels(transport.channels) } catch {
-                EngineLog.emit("[Passthrough] \(transport.channels) channels refused: \(error)", category: .engine)
-            }
+            EngineLog.emit("[Passthrough] AE#1302: no channel preference for \(transport) "
+                           + "(output \(session.outputNumberOfChannels) now)", category: .engine)
         }
         try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
         let rate = Int(session.sampleRate.rounded())
