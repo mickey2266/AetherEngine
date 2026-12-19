@@ -92,7 +92,15 @@ enum BitstreamOutput {
         let session = AVAudioSession.sharedInstance()
         let started = Date()
         clearChannelPreference(session)
-        await playMATDetour(seconds: resetSeconds)
+        // AE#1302: no MAT detour before an eight-channel transport. It leaves the HDMI link in Dolby MAT just
+        // before the bursts start, and on a Samsung HW-Q990F they then arrived as Multichannel PCM; Zappy plays
+        // eight-channel bursts there without one. The detour was measured for two-channel bursts on Sonos,
+        // which keep it.
+        if transport.channels > 2 {
+            EngineLog.emit("[Passthrough] AE#1302: no MAT detour before \(transport)", category: .engine)
+        } else {
+            await playMATDetour(seconds: resetSeconds)
+        }
         guard stillCurrent() else {
             EngineLog.emit("[Passthrough] load superseded during the detour; session left as it is", category: .engine)
             return false
