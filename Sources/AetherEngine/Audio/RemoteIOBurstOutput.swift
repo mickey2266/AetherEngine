@@ -25,6 +25,12 @@ struct BurstRing: ~Copyable {
     private(set) var framesAligned: Int64 = 0
     /// After a resync, the read plays idle up to here: the first burst preamble at or after the frame due.
     private var alignedUntil: Int64?
+    /// TEST (AE#1302): frames added to every `due`, so the very first cycle lands on the first burst instead
+    /// of playing zeros up to it (the output latency, about 0.1 s). Audio then runs that much ahead of the
+    /// picture; a test of whether the receiver locks when the stream opens on a burst, as Zappy's does.
+    /// Eight channels only.
+    private(set) var startOffset: Int64 = 0
+    private var startOffsetSet = false
     /// How far past the frame due a resync looks for the next preamble. Longer than any burst period the
     /// muxer writes (a DTS-HD type IV burst at 192 kHz is 8192 frames).
     static let alignSearchFrames: Int64 = 16_384
@@ -98,7 +104,14 @@ struct BurstRing: ~Copyable {
 
     /// `frames` frames for the cycle the clock puts at `due`. Reads on from the last cycle while the clock
     /// agrees within the tolerance, and jumps to `due` otherwise (the start, a seek, a resume).
-    mutating func read(due: Int64, frames: Int, into buffer: UnsafeMutableRawPointer) {
+    mutating func read(due clockDue: Int64, frames: Int, into buffer: UnsafeMutableRawPointer) {
+        if !startOffsetSet, hasData {
+            startOffsetSet = true
+            if bytesPerFrame == 16, framesFromRing == 0, clockDue < validFrom, validFrom - clockDue <= Int64(idleFrames) {
+                startOffset = validFrom - clockDue
+            }
+        }
+        let due = clockDue + startOffset
         if nextFrame == nil || abs(due - nextFrame!) > toleranceFrames {
             nextFrame = due
             resyncs += 1
@@ -402,14 +415,14 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     /// The counters, copied under `lock`; the line is built after it, off the lock the render thread takes.
     private struct Snapshot {
         var stats: Stats
-        var played: Int64, missing: Int64, aligned: Int64
+        var played: Int64, missing: Int64, aligned: Int64, offset: Int64
         var resyncs: Int
         var range: (from: Int64, to: Int64)?
         var clockRate: Double
     }
 
     private func snapshotLocked() -> Snapshot {
-        Snapshot(stats: stats, played: ring.framesFromRing, missing: ring.framesMissing, aligned: ring.framesAligned,
+        Snapshot(stats: stats, played: ring.framesFromRing, missing: ring.framesMissing, aligned: ring.framesAligned, offset: ring.startOffset,
                  resyncs: ring.resyncs, range: ring.hasData ? (ring.validFrom, ring.validTo) : nil, clockRate: clockRate)
     }
 
@@ -417,7 +430,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private func statsLine(_ s: Snapshot) -> String {
         func seconds(_ frame: Int64) -> String { String(format: "%.3f", Double(frame) / sampleRate) }
         let ringRange = s.range.map { "[\(seconds($0.from)), \(seconds($0.to)))" } ?? "empty"
-        return "cycles=\(s.stats.cycles) played=\(s.played) missing=\(s.missing) aligned=\(s.aligned) "
+        return "cycles=\(s.stats.cycles) played=\(s.played) missing=\(s.missing) aligned=\(s.aligned) offset=\(s.offset) "
             + "resyncs=\(s.resyncs) | idle cycles: noClock=\(s.stats.idleNoClock) rate=\(s.stats.idleRate) "
             + "silenced=\(s.stats.idleSilenced) noData=\(s.stats.idleNoData) | "
             + "due=\(s.stats.lastDue.map(seconds) ?? "-") ring=\(ringRange) clockRate=\(String(format: "%.4f", s.clockRate))"
