@@ -563,7 +563,7 @@ Current rule: [architecture-software.md › Deinterlace timing log](architecture
 - The copy out of FFmpeg's pool costs about a third of the graph at 1080i (3.9 ms for two output frames).
 - `decode` is this thread's wait in libavcodec, not the decode itself: MPEG-2 decodes on frame threads.
 - None of this is an Apple TV figure. The decoder thread's share of a 16.7 ms field interval is what an Apple TV log should be read against.
-- The table predates FFmpegBuild 4.0.1 (AE#1193), whose `bwdif_videotoolbox` reads integer texture views and runs one lane for luma. Run through the FFmpeg CLI on an M1, that took 1080i NV12 at field rate from about 6.1 to 3.7 ms per input frame, with the same frames. The `pull` column above has not been measured again.
+- The table predates FFmpegBuild 4.0.1 (AE#1193), whose `bwdif_videotoolbox` reads integer texture views and runs one lane for luma. Run through the FFmpeg CLI on an M1, that took 1080i NV12 at field rate from about 6.1 to 3.7 ms per input frame, with the same frames. FFmpegBuild 4.2.2 (AE#1193 round two) runs two luma samples per thread and cut the GPU time per 1080i NV12 field from 0.189 to 0.131 ms on an M1 Max; through the FFmpeg CLI on an M1, upload and download included, 1080i NV12 got 22% faster. The `pull` column above has not been measured again.
 
 ### Segment cutting by decode time
 
@@ -1016,6 +1016,38 @@ Measured on 2026-12-10, Apple M1 (7 GPU cores), macOS 27.2. **The answer first: 
 
 So the automatic stage runs the ML pass, then Lanczos-3, and Lanczos-3 alone where the device offers no ML factor. It no longer needs MetalFX or tvOS 27.2. The A15 wall times of the automatic column were taken with MetalFX after the ML pass; the ML pass is most of them.
 
+### One pass under a zoom (Sodalite#118)
+
+Measured on 2026-12-18. The answer first: **under a fill zoom, one Lanczos-3 pass from the visible part of the frame straight to the screen pixels it covers scores 1.8 to 2.6 VMAF NEG above the old path, in 13 of 13 scenes at every ratio.** The old path ran Lanczos-3 on the whole frame to the fit size, and the compositor zoomed that up. classicjazz proposed the one pass in Sodalite#118.
+
+Current rule: [api.md › Filling past bars in the picture](api.md#filling-past-bars-in-the-picture).
+
+**Method.** A simulation in Python, luma only. The 13 xiph.org scenes of [Lanczos for 1080p](#lanczos-for-1080p), frame 0 each, are the 3840x2160 references. Each reference was taken down with Lanczos into a 1920x1080 file with the bars painted in, for four pictures: 1920x800 (2.39), 1920x960 (2.00), 1920x1038 (1.85) and 1440x1080 (4:3, pillarboxed). Then three ways back to the 3840x2160 screen, each quantized to 8 bit:
+
+- **Old path:** Lanczos-3 on the whole frame to 3840x2160, then a bilinear zoom of the visible part to the screen. Bilinear is how the Apple TV scales a layer ([Lanczos for 1080p](#lanczos-for-1080p)).
+- **One pass:** Lanczos-3 from the visible part of the file (fractional start and size) straight to 3840x2160. Taps at the window's edge read the real neighbours in the file.
+- **No upscaler:** one bilinear pass from the visible part, which is what the compositor does with upscaling off.
+
+VMAF NEG (`vmaf_v0.6.1neg`) against the reference, means over the 13 scenes:
+
+| Picture | Old path | One pass | No upscaler | One pass minus old path, per scene |
+|---|---|---|---|---|
+| 2.39 | 83.14 | 85.74 | 72.36 | +1.09 to +3.94 |
+| 2.00 | 86.99 | 89.05 | 78.02 | +1.01 to +3.28 |
+| 1.85 | 88.30 | 90.11 | 80.19 | +0.98 to +2.85 |
+| 4:3 | 83.37 | 85.92 | 72.53 | +1.02 to +3.84 |
+
+- PSNR-Y moves the same way, about 0.2 dB.
+- The scenes are clean camera originals, as in the 1080p measurement. Compressed sources were not measured.
+- The compositor being bilinear is the 1080p measurement's finding, taken over for the zoom. The simulation does not run on a device.
+
+**Getting the window onto the screen.** Measured on 2026-12-18 on an M1 Max Mac (macOS 27.2), AetherPlayer playing a 1280x720 test picture with painted bars, the picture size cycled every 3 s through 2.39, Original, 2.00, 2.39, 4:3 and Original. The screen was recorded at 60 fps, and every frame unlike both its neighbours, while the two were alike, counted as a wrong frame.
+
+- **The layer refits a frame of another shape when it is enqueued**, about 250 ms before it shows. With the aspect gravity, the windowed frames still on screen were squeezed into the incoming frame's shape for that long. Under a zoom the layer now lies exactly on its rectangle with `.resize`, so the frame's shape decides nothing.
+- **A frame's first refresh on screen comes a refresh before a layout made when the layer reads it back.** Going by the layer's clock was no closer. Most switches showed one frame in the wrong layout, and a frame of the other shape could flash once unzoomed.
+- **Covering the switch fixes it.** From 50 ms before the switch until 35 ms after the layer reads back the new frame, a plain layer with the frame on screen lies over the video. A held still was too slow for this: a new sample buffer layer showed its frame a refresh or more after it went up. With 25 ms of lead the cover still missed the first switch of a session now and then.
+- **Result:** 8 recordings, about 100 switches, no wrong frame. The picture stands still for about six refreshes at each switch. Without the upscaler, the same cycle showed no wrong frame either.
+
 ### Bed regression in a Debug build (AE#1106)
 
 Measured on an M1 on 2026-11-21. **With per-bin Swift loops the bed regression ran at 0.2x real time in an unoptimised build, so a host's Debug build stalled TrueHD Atmos on every segment. Through Accelerate it runs at 11x there, and twice as fast optimised.** An Apple TV has not been measured since the change.
@@ -1297,6 +1329,60 @@ Current rule: [api.md › Live](api.md) note 2 on `liveStartupGraceSeconds`.
 - **Rebuffers:** none in the first two columns. The one-segment start rebuffered in 3 of 3 runs on the 2 s strict cell, so it stays opt-in. A host saw a 4.5 s stall from it on real channels.
 - **`-16832`:** grace 0 on a strict origin logs one or two `restarting ... from end of live playlist` warnings per start. On macOS they delay nothing (`playing` still comes at 0.27 to 0.37 s). On a bursting origin there were none, because the burst deepens the window before AVPlayer looks.
 - **Why the grace bought nothing:** on a burst origin the window stops just short of the holdback (5.76 of 6 s on the 0.48 s cell), and the grace waited a full segment for the next keyframe at 1x. The AE#936 early exit keeps 0.5 s of slack, so it rarely fires at these lengths.
+
+### Live join: a connect backlog on a raw stream
+
+Measured: since 7.71.0, a `.fastZap` join of a raw stream that opens with a backlog could start the backlog minus the holdback behind the live point, and stay there. Waiting for the backlog to land, then leaving the placement to AVPlayer, put every fast, unthrottled run below at the edge from its first 1 Hz reading, at most 2.2 s behind with 2 s segments. The first frame comes about 0.35 s later on the fixture and about 1.2 s later on two IPTV channels.
+
+Current rule: [api.md › A raw stream that opens with a backlog](api.md#a-raw-stream-that-opens-with-a-backlog).
+
+`aetherctl live --realtime --dvr-window 1800 --seconds 40`, debug build, MacBook Air M4, macOS 27.2.1, 2026-12-16. Seed: 1080p25 H.264 High + AAC, 2 s GOP, 5 Mbit/s MPEG-TS. `--preroll N` sends N s at link speed on connect, on top of the fixture's 2 s lead. Each cell gives the first 1 Hz reading behind the published live point, about a second into playback (where the session runs, not where the first frame was placed), the live-edge verdict standing at that reading, and the first frame. One run per cell unless noted.
+
+| backlog | 7.70.0 | main before the fix | with the fix |
+|---|---|---|---|
+| none (`--preroll 0`) | 0.0 s, at edge | 0.0 s, at edge, 2.82 s | 0.0 s, at edge, 2.83 to 2.85 s (2 runs) |
+| 8 s | not run | 0.2 s, at edge, 0.12 s | 0.2 s, at edge, 0.49 s |
+| 18 s | 6.2 s, at edge | 10.2 s, `BEHIND`, 0.13 s | 2.2 s, at edge, 0.46 to 0.49 s (4 runs) |
+| 30 s | not run | 22.2 s, `BEHIND`, 0.16 s | 2.2 s, at edge, 0.51 s |
+| 18 s, `.standard` | not run | 1.2 s, at edge, 0.71 s | 1.2 s, at edge, 0.72 s |
+
+- **The hold** lasted 0.31 to 0.36 s on the unthrottled `.fastZap` runs with a backlog (8, 18 and 30 s here, and the unthrottled `play` run below). The backlog lands in about 50 ms, and the rate over 0.25 s reads calm about a quarter second later. The `.standard` row and the source without a backlog were not held and kept their first-serve lines.
+- **The placement.** Every `.fastZap` row left its mount seek to the first playlist. With an 18 s or 30 s backlog that playlist listed 9 or 15 segments, and AVPlayer placed the item. With 8 s it listed 4, short of a holdback past the head, so the host sought to the head, which was then 0.2 s behind the live point. Without a backlog it listed 2, and the seek came as before.
+- **One segment further back.** The 18 s and 30 s cells read 2.2 s behind, one 2 s segment more than the 0.2 s the 8 s cell reads. The hold ends before the cutter closes the segment that holds the end of the burst, because that segment's closing keyframe arrives in real time. A build that judged calm over 0.5 s also served that segment: it read 0.2 s behind, with the first frame at 0.69 to 0.72 s.
+- **The session.** Before, the 18 s and 30 s cells read `BEHIND` at their first reading and stayed there. On main this depends on timing: a separate 3 min run with an 18 s backlog served its first manifest at 8 segments, because the backlog had landed before AVPlayer asked, and read 2.3 s behind, at the edge. After, every unthrottled run read at the edge from its first reading and stayed there. Over 3 min with an 18 s backlog and with none, no run logged `-16832`, `-12888` or a rebuffer.
+- **Rewind.** The backlog stays in the window. A seek to item time 4.0 s, inside it, landed in 74 ms and played on, and `--rewind-test` passed (normal-play spread 1.03 s, 1.30 s before).
+- **Freeze and reload.** Same verdicts as before. The rejoin after `--reload-test` still serves at two segments, with no hold.
+- **Drop, what both builds shared.** One run each. The reconnect about 25 s in began with a damaged packet, and the cutter held it until the replay resolved about 50 s in. The playlist stopped growing, AVPlayer logged `-12888`, and playback rebuffered. Both runs exited 0. The reconnect code is not part of this change.
+- **Drop, what only the fix showed.** It rebuffered earlier, at 36.47 s against 44.13 s on main, and it published a source reset at 48.65 s. Main reached its recovery nudge at 50.32 s and published no reset. Starting near the live point leaves less received media to play through a freeze: the same runway a host's Jump to Live (`seekToLiveEdge()`) leaves today. The logs show that difference in runway. They do not show whether the reset came from it or from where the stream broke, and an earlier run with the fix reconnected with no rebuffer.
+- **A link slower than the backlog** starts as before. `aetherctl play --live --throttle-kbps N`, 18 s backlog, one run per cell:
+
+  | link | the gate | first frame, before / with the fix |
+  |---|---|---|
+  | 10 Mbit/s (about 2x) | no hold | 3.05 s / 2.99 s |
+  | 15 Mbit/s (about 3x) | no hold | 2.05 s / 2.12 s |
+  | 25 Mbit/s (about 5x) | `connect backlog landing too slowly to move the start (read 3.9x)` | 1.41 s / 1.32 s |
+
+  Every cell served two segments and sought to their head, as before, and sat 11 to 12 s behind 20 s in on both builds. A build without the slow-link check held 1.5 s through the 15 Mbit/s link and started 2 s further behind.
+
+Two raw MPEG-TS H.264 IPTV channels, same Mac and day, `aetherctl play --live --dvr-window 1800`, 5 min per run, one run per build. The runs on main came about 8.5 hours before the runs with the fix. "Off the edge" counts the 1 Hz readings with `isAtLiveEdge` false. "Landed" is when the last segment of the burst was cut, counted from the second cut, the first moment the gate could serve.
+
+| | channel 1, main | channel 1, fix | channel 2, main | channel 2, fix |
+|---|---|---|---|---|
+| connect backlog | 21.5 s | 15.7 s | 19.4 s | 24.8 s |
+| landed | 1.16 s | 1.51 s | 1.12 s | 0.64 s |
+| hold | none | 1.16 s, ended on calm | none | 0.92 s, ended on calm |
+| first playlist | 2 segments, seek to head | 11 segments, AVPlayer places | 2 segments, seek to head | 11 segments, AVPlayer places |
+| first frame | 3.35 s | 4.54 s | 1.96 s | 3.16 s |
+| behind the live point, first reading | 18.3 s | 0.5 s | 5.5 s | 0.0 s |
+| behind, median over 5 min | 19.2 s | 0.1 s | 9.1 s | 0.0 s |
+| off the edge, first 180 readings | 180 | 0 | 170 | 0 |
+| rebuffers | 0 | 0 | 0 | 0 |
+| `-16832` | 1 | 0 | 1 | 0 |
+
+- **Both channels hand the backlog over in chunks.** The rate over 0.25 s read calm once a chunk had landed (channel 1, read 1.5x) or in a gap between two chunks (channel 2, read 0.0x), which ended both holds.
+- **Both first playlists listed 11 segments.** Channel 2's held its whole burst. Channel 1's hold ended 0.35 s before the last cut of its burst, so its first playlist stopped one segment short of it. Both read at the edge from their first reading, 0.5 s and 0.0 s behind.
+- **The first frame came 1.2 s later on both channels**, against holds of 1.16 s and 0.92 s.
+- **"Behind" swings on both builds**, because the second channel sends in bunches every few seconds. The `-12888` warnings mid-run on both builds come from the same bunches, not from the join.
 
 ### Live join: sealing over the upstream segment
 
