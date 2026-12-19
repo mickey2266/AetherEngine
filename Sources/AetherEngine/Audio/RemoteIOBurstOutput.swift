@@ -486,7 +486,6 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }
         EngineLog.emit("[RemoteIOBurst] session mode \(session.mode.rawValue) (was \(before.rawValue)), "
                        + "\(Int(session.sampleRate)) Hz after \(Int(rateWait * 1000)) ms", category: .swPlayback)
-        if channels == 8 { startMediaClock() }
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -539,7 +538,6 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             return false
         }
         self.unit = unit
-        scheduleClockRestart(unit)
         return true
     }
 
@@ -571,6 +569,74 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
             }
         }
     }
+
+    /// AE#1302: a short Remote IO play of silence, started and stopped before the renderer plays, so the HDMI
+    /// output moves off the time-sync clock. In audiomxd, eight-channel bursts reached a Samsung HW-Q990F
+    /// intact only once the output ran on the HDMI device's own clock; the system picks it ("media clock is
+    /// <HDMI>", "Setting clock for VAD … to <HDMI>") when the last client playing to it stops, as Zappy's
+    /// Remote IO does a moment after its start, and keeps it until the HDMI device is rebuilt. Our own restarts
+    /// never got there: the renderer, the engine's clock, still counted as playing, so the hardware kept
+    /// running and nothing was picked again. Here nothing of ours plays yet. Leaves the preferred rate as found.
+    static func primeHDMIClock(sampleRate: Double) {
+        let session = AVAudioSession.sharedInstance()
+        let found = session.preferredSampleRate
+        do { try session.setPreferredSampleRate(sampleRate) } catch {
+            EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(Int(sampleRate)) Hz refused: \(error)", category: .swPlayback)
+        }
+        var waited = 0.0
+        while session.sampleRate != sampleRate, waited < 1.0 {
+            Thread.sleep(forTimeInterval: 0.005)
+            waited += 0.005
+        }
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
+        var made: AudioUnit?
+        var notes: [String] = []
+        if let component = AudioComponentFindNext(nil, &description),
+           AudioComponentInstanceNew(component, &made) == noErr, let unit = made {
+            var format = AudioStreamBasicDescription(
+                mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 16, mFramesPerPacket: 1, mBytesPerFrame: 16, mChannelsPerFrame: 8,
+                mBitsPerChannel: 16, mReserved: 0)
+            var callback = AURenderCallbackStruct(inputProc: { _, _, _, _, _, ioData in
+                if let ioData {
+                    for buffer in UnsafeMutableAudioBufferListPointer(ioData) {
+                        if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+                    }
+                }
+                return noErr
+            }, inputProcRefCon: nil)
+            var status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                              &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+            if status == noErr {
+                status = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                              &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+            }
+            if status == noErr { status = AudioUnitInitialize(unit) }
+            if status == noErr { status = AudioOutputUnitStart(unit) }
+            notes.append("start \(status)")
+            if status == noErr {
+                Thread.sleep(forTimeInterval: primerPlaySeconds)
+                notes.append("stop \(AudioOutputUnitStop(unit))")
+            }
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            Thread.sleep(forTimeInterval: primerStoppedSeconds)
+        } else {
+            notes.append("no Remote IO")
+        }
+        do { try session.setPreferredSampleRate(found) } catch {
+            notes.append("rate not handed back (\(error))")
+        }
+        EngineLog.emit("[RemoteIOBurst] AE#1302 clock primer: \(Int(session.sampleRate)) Hz after \(Int(waited * 1000)) ms, "
+                       + "silence for \(Int(primerPlaySeconds * 1000)) ms, \(notes.joined(separator: ", ")), "
+                       + "then \(Int(primerStoppedSeconds * 1000)) ms stopped", category: .swPlayback)
+    }
+
+    static let primerPlaySeconds = 0.08
+    static let primerStoppedSeconds = 0.25
 
     private func startMediaClock() {
         var clock: CMClock?

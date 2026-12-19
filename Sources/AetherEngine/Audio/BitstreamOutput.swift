@@ -125,6 +125,7 @@ enum BitstreamOutput {
             EngineLog.emit("[Passthrough] AE#1302: no channel preference for \(transport) "
                            + "(output \(session.outputNumberOfChannels) now)", category: .engine)
         }
+        if rateAtRemoteIO { RemoteIOBurstOutput.primeHDMIClock(sampleRate: Double(transport.sampleRate)) }
         try? await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
         let rate = Int(session.sampleRate.rounded())
         let channels = session.outputNumberOfChannels
