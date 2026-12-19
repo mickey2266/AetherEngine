@@ -466,7 +466,9 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         // deactivate, set category and the default mode, ask for the rate and channel count, activate, and
         // only then create Remote IO. Ours was active since the renderer's start, in movie playback.
         let session = AVAudioSession.sharedInstance()
-        // The PCM primer (playPCMPrimer) is off: it did not unlock the bursts.
+        // TEST (AE#1302): the PCM primer again, now that 192 kHz is asked for only below: 48 kHz PCM, then
+        // straight to the 192 kHz bursts, as Zappy's toggle.
+        if channels == 8 { Self.playPCMPrimer(session: session) }
         let before = session.mode
         var steps: [String] = []
         func step(_ name: String, _ body: () throws -> Void) {
