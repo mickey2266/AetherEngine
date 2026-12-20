@@ -82,8 +82,8 @@ the public-API contract.
 - **TrueHD under `audioBitstreamPassthroughLossless` goes out through Remote IO (tvOS, experimental, AE#1302).**
   The renderer's audio queue runs through a time-stretcher even at speed 1, and eight channels did not reach a
   directly connected Samsung HW-Q990F or Denon AVR-X1700H bit for bit. The renderer now stays muted as the clock
-  for picture, seek and pause, and the bursts play from Remote IO in step with it. Checked with AC-3 forced onto
-  this output (`AETHER_BITSTREAM_REMOTEIO`) on a Sonos Arc: playback, seek and pause held "Dolby 5.1". The
+  for picture, seek and pause, and the bursts play from Remote IO in step with it. Checked with AC-3 on this
+  output on a Sonos Arc: playback, seek and pause held "Dolby 5.1". The
   eight-channel path itself still needs a receiver on the Apple TV's own port to confirm.
 
 - **Remote IO logs what its cycles did, and a resync waits for the next burst (AE#1302).** A first test on the
@@ -119,23 +119,18 @@ the public-API contract.
   DTS-HD over eight channels decode until the app restarts, so a retry cannot crash the server again.
 
 - **Two test switches for the start of a run (AE#1302).** `AETHER_BITSTREAM_START_MS` sets how much of a run's
-  start (a start, a seek, a resume after pause) goes out as silence (default 300 ms), and `AETHER_BITSTREAM_START_FILL=zeros` makes it zeros instead of
-  pause bursts. A Denon AVR-X1800H locked behind zeros and 150 ms where it fell to PCM behind pause bursts
-  (in mikhoeg-stack's own player). A Sonos Beam did the opposite, so the default stays.
+  start (a start, a seek, a resume after pause) goes out as silence (default 300 ms), and `AETHER_BITSTREAM_START_FILL=zeros` or `=pause` forces
+  what it is made of on both outputs. By default Remote IO plays zeros there and the renderer pause bursts.
 
 ### Fixed
 
-- **Two-channel bursts forced onto Remote IO no longer reach the renderer too (tvOS, experimental, AE#1302).**
-  With `AETHER_BITSTREAM_REMOTEIO`, the renderer still got a copy of AC-3, E-AC-3 and DTS bursts, unmuted until
-  Remote IO was attached. On a Samsung HW-Q990F, E-AC-3 clicked once at each start, resume and seek. The renderer
-  now gets none of them, as for the eight-channel transport, and only keeps the clock.
-- **`AETHER_BITSTREAM_START_FILL=zeros` also makes Remote IO's idle frames zeros (tvOS, experimental, AE#1302).**
-  Remote IO played pause bursts whenever nothing was due (a pause, right after a seek) for a two-channel stream,
-  whatever the switch said. With the renderer left out, E-AC-3 still clicked once at each start, resume and seek
-  on a Samsung HW-Q990F, where TrueHD, idle on zeros, started clean. The switch now covers both silences.
-- **Two-channel bursts on Remote IO skip the MAT detour (tvOS, experimental, AE#1302).** The 4 s of Dolby MAT
-  before the first burst was measured on the renderer path. With `AETHER_BITSTREAM_REMOTEIO`, two-channel bursts
-  now skip it, as the eight-channel transport does, so they start about 4 s sooner.
+- **Remote IO's idle frames are zeros in stereo too (fork, tvOS, experimental, AE#1302).** Remote IO played pause
+  bursts whenever nothing was due (a pause, right after a seek) for a two-channel stream. On a Samsung HW-Q990F,
+  E-AC-3 still played a short burst of static after each seek with #1336's zeros in front of the run, and played
+  clean with zeros here too. `AETHER_BITSTREAM_START_FILL=pause` brings the pause bursts back.
+- **Two-channel bursts on Remote IO skip the MAT detour (fork, tvOS, experimental, AE#1302).** The 4 s of Dolby MAT
+  before the first burst was measured on the renderer path. Two-channel bursts now go through Remote IO (#1336)
+  and skip it, as the eight-channel transport does, so they start about 4 s sooner.
   `AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR` plays it anyway.
 - **7.1 on the software host played its side and rear surrounds swapped.** `AudioDecoder` writes FFmpeg's 7.1
   order (FL FR FC LFE BL BR SL SR) and stamped it `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), naming the back pair
@@ -149,6 +144,18 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+- **No white noise at the start, after a pause or after a seek with stereo bitstream passthrough (tvOS, AE#1302).**
+  Stereo bursts (AC-3, E-AC-3, DTS, DTS-HD type IV) now go out through Remote IO like the eight-channel ones, the
+  renderer only keeps the clock, and a run starts behind zeros instead of pause bursts. Through the renderer a Sonos
+  Beam played seconds of noise at each of those points with DTS, and a Samsung HW-Q990F with DD+ (mickey2266).
+  `AETHER_BITSTREAM_RENDERER` brings the old path back for a comparison.
+
+- **A Dolby Vision record over a stream with no RPU plays its HDR10 base layer instead of a black picture (AE#1310,
+  found by qoli).** Some remuxes drop the RPU and the enhancement layer but keep the container's Profile 7 or 8
+  record. Served as Dolby Vision, AVPlayer never showed a frame. The load now peeks the first video packets, and
+  when eight go by without an RPU the session takes the `.baseLayerOnly` route. A 12 s run of such a file on macOS
+  went from 0 frames to 258.
+
 - **Remote HLS subtitle and caption options keep their own name (AE#1311, found and patched by rideor11).**
   `subtitleTracks` named every option after AVFoundation's `displayName`, which comes from the language alone, so
   CC1, CC2 and "English SDH" all read the same in a host menu. The name is now the rendition's playlist `NAME`, and
