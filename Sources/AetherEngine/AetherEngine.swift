@@ -3289,6 +3289,10 @@ public final class AetherEngine: ObservableObject {
     /// (`checkBitstreamTransport`, `BitstreamOutput.prepare`). Cleared with every load, since the route
     /// can change between.
     var bitstreamCheckedTransports: [BitstreamTransport: Bool] = [:]
+    /// The running host sends a codec this session can no longer carry, though the track still goes as
+    /// bursts on another transport (DTS-HD whose eight channels failed on a reactivation): the next
+    /// reconcile rebuilds even though the track stays on passthrough.
+    var bitstreamTransportChangedUnderHost = false
     /// When this engine last asked tvOS for an eight-channel transport or prepared one. A media services
     /// reset within 10 s of it counts as one under that transport, even before a burst went out.
     var bitstreamWideTransportTouchedAt: Date?
@@ -5947,6 +5951,7 @@ public final class AetherEngine: ObservableObject {
         // AE#1260: a rebuild of the same source declares the box the first session showed.
         if !loadKeepsDynamicRange { detectedPictureArea = nil }
         bitstreamCheckedTransports = [:]
+        bitstreamTransportChangedUnderHost = false
         bitstreamContinuousAudio = nil
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
         // this one through a reader that outlived it.
@@ -6566,6 +6571,7 @@ public final class AetherEngine: ObservableObject {
             preferredLanguages: options.preferredAudioLanguages,
             prefersObjectAudio: Self.prefersObjectAudio(options),
             rendersDTSX: options.rendersDTSXObjectAudio,
+            prefersLossless: options.audioBridgeMode == .lossless,
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
         let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex

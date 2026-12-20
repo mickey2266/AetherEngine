@@ -1067,7 +1067,9 @@ Limits:
 - Timestamps that run behind the sound are left alone, since catching up would mean dropping sound.
 - Small steps may add at most 0.5 % of the time played, plus a quarter second. A track whose timestamps run ahead faster than that (a header that names the wrong sample rate) would get a gap every few frames, so the producer stops filling and logs `AE#1262 audio timestamps run ahead`.
 - Only codecs whose frames all decode to the same length and whose silence the engine can encode: AAC-LC and AC-3. Bridged tracks fill their own gaps (AE#1208). Live sources are not filled.
-- A step of a quarter second or more is a hole. In an MP4 the frame before it already lasts the whole step, so the hole fill above never saw it. The ledger fills it and hands it to the same damage check.
+- A step of a quarter second or more is a hole. In an MP4 the frame before it already lasts the whole step, so the hole fill above never saw it. That frame is now written one frame long (see below), so the hole fill above sees the hole and fills it, and logs `audio hole … filled with …`. The ledger only fills such a hole itself when the frame before it could not be shortened.
+
+The real frame before a fill is written one frame long, ending where the silence starts (only when the track's silence encodes at all, checked once), instead of with the step in its duration. movenc starts each fragment where the last sample of the previous one ended, so a fragment that closed after that frame put the silent frame on the next packet's timestamp with duration 0 (21 of 27 fills on the synthetic file). The decoded sound was the same, but a sample of length 0 is one a strict parser may drop.
 
 Each fill logs `AE#1262 … silent … frame(s) before …s` (the first three, then every hundredth).
 
@@ -1545,7 +1547,7 @@ The older switches still work and map onto the set. `audioBitstreamPassthrough =
 | AC-3 | stereo at the source rate | same |
 | E-AC-3, with or without Atmos (JOC) | stereo at four times the source rate (192 kHz) | same |
 | DTS core | stereo at the source rate | same |
-| DTS-HD MA / HRA, DTS:X | its DTS core, so the receiver shows DTS 5.1 | whole, as type IV at 192 kHz stereo. Each frame too large for that goes as its core. With `AETHER_BITSTREAM_DTSHD_HBR`, over eight channels at 192 kHz instead (below) |
+| DTS-HD MA / HRA, DTS:X | its DTS core, so the receiver shows DTS 5.1 | whole, as type IV at 192 kHz stereo. Each frame too large for that goes as its core. With `audioBitstreamDTSHDHighBitRate`, over eight channels at 192 kHz instead (below) |
 | DTS Express | not sent: it has no core, and the muxer refuses its frames | same |
 | TrueHD, with or without Atmos | not sent: the engine decodes it, its object renderer takes Atmos | whole, in Dolby MAT frames over eight channels at 192 kHz, if tvOS grants eight channels |
 
@@ -1612,9 +1614,11 @@ The conditions it names: the TV has to tell the Apple TV it takes 192 kHz, and p
 
 Before the producer is built, the engine asks tvOS for eight output channels (`BitstreamOutput.grants(channels:)`) and clears the preference again. It asks on every load that could send TrueHD (or DTS-HD over eight channels), on the software host too, and again when an audio switch lands on a TrueHD track. Fewer than eight (6 behind the Arc's TV) proves the transport cannot get through, and TrueHD decodes as without the option. Eight does not prove it can: on the Beam they were granted and mixed down after. So the option stays a user's choice, and the log names the grant (`8-channel check: tvOS grants N`). DTS-HD needs no extra channels. Neither Sonos decodes its bursts: a Sonos Arc behind a TV on eARC showed `Unknown audio input format: 38` for a whole DTS-HD MA + DTS:X clip sent this way through the engine, where the same clip as its core showed `DTS 5.1` (AE#1327). That is why a Sonos setup leaves `.dtsHD` out. TrueHD's eight-channel transport gets no pause bursts in holes.
 
-**DTS-HD over eight channels (test-only).** `AETHER_BITSTREAM_DTSHD_HBR` sends DTS-HD under `.dtsHD` as type IV at 768 kHz in the muxer's stereo count (`dtshd_rate` 768000), which is eight channels at 192 kHz, HDMI's high bit rate. It takes the same path as TrueHD: the eight-channel check, Remote IO, no MAT detour. Four times the room of the stereo transport fits the DTS:X peaks that go as core there. On a 3 s DTS:X clip, every frame that overflowed in stereo went whole. Two Denons (AVR-X1700H, AVR-X1800H) took no burst inside eight-channel PCM at all, TrueHD or DTS-HD, so stereo stays the default.
+**DTS-HD over eight channels.** `LoadOptions.audioBitstreamDTSHDHighBitRate` sends DTS-HD under `.dtsHD` as type IV at 768 kHz in the muxer's stereo count (`dtshd_rate` 768000), which is eight channels at 192 kHz, HDMI's high bit rate. It takes the same path as TrueHD: the eight-channel check, Remote IO, no MAT detour. Four times the room of the stereo transport fits the DTS:X peaks that go as core there. On a 3 s DTS:X clip, every frame that overflowed in stereo went whole.
 
-**After a media services reset, eight channels stay off.** On tvOS 27.4 beta (24K5531f) the audio server crashed in its resampler as soon as a session reached eight channels at 192 kHz, with nothing played and no Remote IO started (mikhoeg-stack, AE#1302). tvOS restarts the server and posts a media services reset. When that happens while bursts go out over eight channels, or within 10 s of the engine asking tvOS for eight channels or preparing them, the engine bars those transports until the app restarts: TrueHD and DTS-HD over eight channels decode, and the log says `eight channels are barred`. Stereo bursts are not affected.
+It is off by default because receivers differ. A Samsung HW-Q990F locked on TrueHD and DTS-HD this way on the first play after a restart. Two Denons (AVR-X1700H, AVR-X1800H) played every eight-channel burst as noise, TrueHD or DTS-HD (AE#1302). Where tvOS grants fewer than eight channels, or the session does not take them, DTS-HD goes in stereo as without the option. When that happens mid-session (the session comes back from an interruption without its eight channels), the engine rebuilds at the playhead onto the stereo transport. `AETHER_BITSTREAM_DTSHD_HBR` turns it on for a receiver test in a build that does not set it.
+
+**After a media services reset, eight channels stay off.** On tvOS 27.4 beta (24K5531f) the audio server crashed in its resampler as soon as a session reached eight channels at 192 kHz, with nothing played and no Remote IO started (mikhoeg-stack, AE#1302). tvOS restarts the server and posts a media services reset. When that happens while bursts go out over eight channels, or within 10 s of the engine asking tvOS for eight channels or preparing them, the engine bars those transports until the app restarts: TrueHD decodes, DTS-HD goes in stereo, and the log says `eight channels are barred`. Stereo bursts are not affected.
 
 **Preparing the session.** `BitstreamOutput.prepare` runs before the first burst, in this order:
 
@@ -1900,6 +1904,10 @@ The media never moves: AVPlayer still fetches A/V straight from the origin, whic
   - Otherwise the best track for the first preference that matches at all.
   - Otherwise the container default.
   - Within a language, the programme mix ranks ahead of an audio description (`TrackInfo.isVisualImpaired`) and a commentary, so a file that lists either first still opens on the film. A host that follows the system's Audio Descriptions setting picks the described track itself through `audioSourceStreamIndex` (AE#919).
+  - Under `audioBridgeMode = .lossless`, a lossy track then ranks behind a lossless one of the same language (TrueHD, DTS-HD MA, FLAC, ALAC, PCM), so a remux that lists its AAC before its TrueHD still opens on the TrueHD (AE#1303). Three limits:
+    - The lossless track needs at least as many channels. A TrueHD 2.0 never replaces an AAC 5.1.
+    - E-AC-3 never yields. A JOC track keeps its Atmos heights on the stream copy, which the channel bridge would drop, and the probe cannot tell JOC from plain E-AC-3 before a frame is decoded.
+    - Only a language match uses this rank. With no preference, the container default stays, lossy or not.
   - The pick is muxed into the loopback HLS, so it is correct on the first frame with no `selectAudioTrack` reload.
 - **`preferredSubtitleLanguages`** activates a subtitle at the end of load:
   - Within the first preference that has a match, it picks the *best* track by language specificity and then by container disposition: full subtitles rank over SDH (`HEARING_IMPAIRED`), forced, and commentary (`COMMENT`), and text over bitmap.

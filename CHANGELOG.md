@@ -12,6 +12,11 @@ the public-API contract.
 
 ### Added
 
+- **DTS-HD over eight channels is a load option (tvOS, experimental, AE#1302).** `LoadOptions.audioBitstreamDTSHDHighBitRate`
+  replaces the test switch `AETHER_BITSTREAM_DTSHD_HBR`, which still works for receiver tests. A Samsung HW-Q990F
+  locked on it, two Denons played it as noise, so it stays off by default. Where tvOS refuses eight channels, DTS-HD
+  now goes in stereo instead of decoding.
+
 - **The eight-channel bitstream route locks on the first play after a restart (tvOS, experimental, AE#1302, found by
   mickey2266).** While Remote IO plays the bursts, the audio session runs in the default mode instead of movie
   playback, whose Enhance Dialogue processor turned the bursts into static. Remote IO's undocumented property 2024
@@ -34,6 +39,12 @@ the public-API contract.
   survey settled on exactly 1920x816. `aetherctl serve --detect-picture-area` runs the same survey.
 
 ### Changed
+
+- **A language pick prefers lossless audio under `audioBridgeMode = .lossless` (AE#1303, proposed by secunit404).**
+  A remux with an English AAC 5.1 listed before its English TrueHD 5.1 now opens on the TrueHD when the host
+  asked for the lossless bridge. The rank comes after commentary, audio description and object audio, and
+  never crosses a language. A lossless track with fewer channels does not win, E-AC-3 never yields (it may be JOC),
+  and with no language preference the container default stays.
 
 - **FFmpegBuild 4.2.2: the GPU deinterlacers get cheaper again (AE#1193, by classicjazz).** `bwdif_videotoolbox`
   runs two luma samples per thread, with the NV12 and P010 sample layouts fixed at compile time: 31% less GPU time
@@ -126,6 +137,16 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+- **Remote HLS subtitle and caption options keep their own name (AE#1311, found and patched by rideor11).**
+  `subtitleTracks` named every option after AVFoundation's `displayName`, which comes from the language alone, so
+  CC1, CC2 and "English SDH" all read the same in a host menu. The name is now the rendition's playlist `NAME`, and
+  `displayName` is only the fallback when the `NAME` is missing or empty.
+
+- **A silent frame the AE#1262 drift fill puts at the start of a fragment keeps its duration (AE#1262, found by
+  qoli).** The real frame before it still lasted the whole timestamp step. When a fragment closed after it, movenc
+  started the next fragment where that duration ended, so the silent frame landed on the next packet's timestamp with
+  duration 0: 21 of the 27 fills in the issue's synthetic file. That frame now ends where the silence starts.
+
 - **A live stall whose backlog arrives with the resume catches up even when the main thread was busy (AE#1328).**
   The pending catch-up retired once the playhead it saw was one target duration past the stall. AVPlayer plays on
   while the main thread is busy, so a check that ran a few seconds late retired a catch-up whose backlog was

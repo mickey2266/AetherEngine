@@ -846,7 +846,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// Bridge encoder for codecs that cannot stream-copy into fMP4 (TrueHD, DTS, DTS-HD MA, MP3, Opus, EAC3-from-MKV-without-dec3-extradata).
     ///
     /// - `.surroundCompat` (default): EAC3 128 kbps/ch. Surround on every sink, including a soundbar behind legacy ARC. Lossy; downmixes 7.1 to 5.1.
-    /// - `.lossless`: FLAC up to 7.1. Needs a sink that takes multichannel LPCM (an AVR over HDMI, or an AVR or soundbar on eARC); legacy-ARC routes silently downmix to stereo. The engine cannot tell the two apart from the route (AE#794).
+    /// - `.lossless`: FLAC up to 7.1. Needs a sink that takes multichannel LPCM (an AVR over HDMI, or an AVR or soundbar on eARC); legacy-ARC routes silently downmix to stereo. The engine cannot tell the two apart from the route (AE#794). It also ranks a lossless track ahead of a lossy one of the same language in the `preferredAudioLanguages` pick (AE#1303).
     public var audioBridgeMode: AudioBridgeMode
 
     /// TrueHD Atmos and DTS:X delivery (#731). `.off` (default) keeps `audioBridgeMode`'s 7.1 channel
@@ -875,6 +875,13 @@ public struct LoadOptions: Sendable, Equatable {
     /// with the muted renderer as the clock (AE#1302, see `docs/formats.md`), and decodes where tvOS grants
     /// fewer than eight channels.
     public var audioBitstreamPassthroughCodecs: Set<BitstreamCodec> = []
+
+    /// tvOS, experimental: DTS-HD under `.dtsHD` goes over eight channels at 192 kHz (HDMI high bit rate)
+    /// instead of stereo, through Remote IO like TrueHD. The wider transport carries the DTS:X peaks that
+    /// stereo has to send as their core. Off by default: a Samsung HW-Q990F locked on it, two Denons
+    /// (AVR-X1700H, AVR-X1800H) played eight-channel bursts as noise (AE#1302). Where tvOS grants fewer
+    /// than eight channels, DTS-HD goes in stereo as without this.
+    public var audioBitstreamDTSHDHighBitRate: Bool = false
 
     /// Shorthand for `audioBitstreamPassthroughCodecs`: true adds `BitstreamCodec.compressed` (and
     /// `BitstreamCodec.lossless` if `audioBitstreamPassthroughLossless` is set), false empties the set.
@@ -1406,7 +1413,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// there) or not at all (`skipsContainerAttachments`). Default false.
     public var readsContainerAttachmentsAtFirstFrame: Bool = false
 
-    /// Ordered audio-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`). When non-empty and no explicit `audioSourceStreamIndex` is passed to `load`, the engine resolves the first-frame audio track from its single internal probe: the first track whose language matches an entry (preferences scanned in order, case-insensitive, ISO 639-1/2 B+T and English-name synonyms), falling back to the container default when none match. This lets a host honor a saved language preference on the first frame from one open, instead of probing separately or reloading via `selectAudioTrack` after load (#72). An explicit `audioSourceStreamIndex` still wins. Default empty.
+    /// Ordered audio-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`). When non-empty and no explicit `audioSourceStreamIndex` is passed to `load`, the engine resolves the first-frame audio track from its single internal probe: the first track whose language matches an entry (preferences scanned in order, case-insensitive, ISO 639-1/2 B+T and English-name synonyms), falling back to the container default when none match. Within a language the programme mix beats commentary and audio description, and under `audioBridgeMode == .lossless` a lossless track beats a lossy one with no more channels than it (AE#1303). This lets a host honor a saved language preference on the first frame from one open, instead of probing separately or reloading via `selectAudioTrack` after load (#72). An explicit `audioSourceStreamIndex` still wins. Default empty.
     public var preferredAudioLanguages: [String]
 
     /// Ordered subtitle-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`).
