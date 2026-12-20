@@ -114,6 +114,10 @@ the public-API contract.
 
 ### Fixed
 
+- **Two-channel bursts forced onto Remote IO no longer reach the renderer too (tvOS, experimental, AE#1302).**
+  With `AETHER_BITSTREAM_REMOTEIO`, the renderer still got a copy of AC-3, E-AC-3 and DTS bursts, unmuted until
+  Remote IO was attached. On a Samsung HW-Q990F, E-AC-3 clicked once at each start, resume and seek. The renderer
+  now gets none of them, as for the eight-channel transport, and only keeps the clock.
 - **7.1 on the software host played its side and rear surrounds swapped.** `AudioDecoder` writes FFmpeg's 7.1
   order (FL FR FC LFE BL BR SL SR) and stamped it `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), naming the back pair
   Ls/Rs. CoreAudio plays Ls/Rs from the side speakers and Rls/Rrs from the rears, so each pair came from the

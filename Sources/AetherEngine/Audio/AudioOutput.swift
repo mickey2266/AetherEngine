@@ -298,15 +298,18 @@ final class AudioOutput: @unchecked Sendable {
         }
     }
 
-    /// AE#1302: once Remote IO plays the eight-channel bursts (or is being built for them), the renderer
-    /// gets none. It stays in the synchronizer as the clock, which runs with an empty queue. A Samsung
-    /// HW-Q990F showed TrueHD and DTS-HD only with the renderer left out; with it playing a muted copy,
-    /// tvOS kept a playback mixer on the same output. Called with `lock` held, after `mirrorBurstLocked`.
+    /// AE#1302: once Remote IO plays the bursts (or is being built for them), the renderer gets none. It
+    /// stays in the synchronizer as the clock, which runs with an empty queue. A Samsung HW-Q990F showed
+    /// TrueHD and DTS-HD only with the renderer left out; with it playing a muted copy, tvOS kept a playback
+    /// mixer on the same output. Two-channel bursts forced onto Remote IO (AETHER_BITSTREAM_REMOTEIO) are
+    /// left out too: with the renderer's copy, E-AC-3 clicked at each start, resume and seek on that soundbar,
+    /// where the renderer plays unmuted until Remote IO is attached. Called with `lock` held, after
+    /// `mirrorBurstLocked`.
     private func burstsBypassRendererLocked(_ buffer: CMSampleBuffer) -> Bool {
         guard RemoteIOBurstOutput.rendererGetsNothing, burstOutput != nil || burstOutputBuilding,
               let format = CMSampleBufferGetFormatDescription(buffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return false }
-        return asbd.mChannelsPerFrame == 8
+        return RemoteIOBurstOutput.takes(channels: Int(asbd.mChannelsPerFrame))
     }
 
     /// AE#1302 diagnostic (AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER): the renderer gets zeros of the same
