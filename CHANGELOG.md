@@ -122,6 +122,10 @@ the public-API contract.
   Remote IO played pause bursts whenever nothing was due (a pause, right after a seek) for a two-channel stream,
   whatever the switch said. With the renderer left out, E-AC-3 still clicked once at each start, resume and seek
   on a Samsung HW-Q990F, where TrueHD, idle on zeros, started clean. The switch now covers both silences.
+- **Two-channel bursts on Remote IO skip the MAT detour (tvOS, experimental, AE#1302).** The 4 s of Dolby MAT
+  before the first burst was measured on the renderer path. With `AETHER_BITSTREAM_REMOTEIO`, two-channel bursts
+  now skip it, as the eight-channel transport does, so they start about 4 s sooner.
+  `AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR` plays it anyway.
 - **7.1 on the software host played its side and rear surrounds swapped.** `AudioDecoder` writes FFmpeg's 7.1
   order (FL FR FC LFE BL BR SL SR) and stamped it `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), naming the back pair
   Ls/Rs. CoreAudio plays Ls/Rs from the side speakers and Rls/Rrs from the rears, so each pair came from the

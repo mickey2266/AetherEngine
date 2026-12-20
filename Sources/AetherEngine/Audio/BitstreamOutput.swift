@@ -109,8 +109,18 @@ enum BitstreamOutput {
     }
 
     #if os(tvOS)
+    /// The detour only runs for a stereo transport the renderer plays. Through Remote IO it is skipped, as
+    /// for eight channels: it was measured on the renderer path, and Zappy, which writes two-channel bursts
+    /// through Remote IO too, plays none (AE#1302). Not yet measured after a wake from sleep or a channel change.
+    /// AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR plays it anyway, to compare the two on a receiver.
+    nonisolated static func playsMATDetour(for transport: BitstreamTransport) -> Bool {
+        guard transport.channels <= 2 else { return false }
+        return !RemoteIOBurstOutput.takes(channels: transport.channels)
+            || ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR"] != nil
+    }
+
     /// Channel count, MAT detour, sample rate, in that order. Runs before the renderer's first sample.
-    /// The eight-channel transport skips the detour.
+    /// The eight-channel transport skips the detour, and so does any transport Remote IO takes.
     /// Returns whether the session runs at the transport's rate and channel count: bursts at any other
     /// rate get resampled into noise. False also when `stillCurrent` says the load was superseded during
     /// the detour; then nothing after it is written, so a teardown that already ran keeps what it restored.
@@ -119,7 +129,7 @@ enum BitstreamOutput {
         let session = AVAudioSession.sharedInstance()
         let started = Date()
         settleOnTransportChannels(transport.channels, session: session)
-        if transport.channels <= 2 {
+        if playsMATDetour(for: transport) {
             await playMATDetour(seconds: resetSeconds)
             guard stillCurrent() else {
                 EngineLog.emit("[Passthrough] load superseded during the detour; session left as it is", category: .engine)

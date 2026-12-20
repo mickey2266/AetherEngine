@@ -1619,7 +1619,7 @@ Before the producer is built, the engine asks tvOS for eight output channels (`B
 **Preparing the session.** `BitstreamOutput.prepare` runs before the first burst, in this order:
 
 1. The channel count. A stereo transport asks for two and clears the preference again, but only when the output runs another count. A preference of 0 keeps what the link carries, and after a 5.1 PCM movie that was six. On a Denon AVR-X1800H the six stayed through the MAT detour and the receiver stayed on Atmos. Asked for two first, ten starts in a row locked on DTS-HD, two of them right after PCM (mikhoeg-stack, AE#1302). The eight-channel transport always asks for eight and clears the preference again.
-2. The MAT detour, stereo only (above).
+2. The MAT detour, stereo only (above), and not when Remote IO plays the bursts (`AETHER_BITSTREAM_REMOTEIO`). It was measured on the renderer path, and Zappy, which writes two-channel bursts through Remote IO too, plays none (AE#1302). Not yet measured after a wake from sleep or a channel change, the cases it was built for. `AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR` plays it anyway, for a comparison.
 3. The sample rate, then a 2 s settle.
 
 **The start of a run.** The first 300 ms of every run (a start, a seek, a resume) go out as silence in place of the bursts, because the renderer fades in the first samples it plays and a faded burst reads as PCM. The silence is pause bursts by default. Two variables change it for receiver tests:
