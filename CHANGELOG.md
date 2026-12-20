@@ -12,6 +12,19 @@ the public-API contract.
 
 ### Added
 
+- **The eight-channel bitstream route locks on the first play after a restart (tvOS, experimental, AE#1302, found by
+  mickey2266).** While Remote IO plays the bursts, the audio session runs in the default mode instead of movie
+  playback, whose Enhance Dialogue processor turned the bursts into static. Remote IO's undocumented property 2024
+  names the HDMI output as the media clock, so the mix no longer runs on the time-sync clock. A refused property is
+  logged and changes nothing else. `AETHER_BITSTREAM_REMOTEIO_KEEP_MODE` and `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`
+  turn each off for a comparison.
+
+- **Bitstream passthrough is chosen per codec (tvOS, experimental, AE#1327).** `LoadOptions.audioBitstreamPassthroughCodecs`
+  takes a set of `BitstreamCodec` (`.ac3`, `.eac3`, `.dts`, `.dtsHD`, `.trueHD`). A Sonos decodes TrueHD but not
+  DTS-HD: on an Arc, DTS-HD sent whole showed "Unknown audio input format: 38" where its core showed DTS 5.1. With
+  `[.ac3, .eac3, .dts, .trueHD]` TrueHD goes whole and DTS-HD as its core. `audioBitstreamPassthrough` and
+  `audioBitstreamPassthroughLossless` still work, map onto the set, and are deprecated.
+
 - **The engine can measure the picture area during the load and declare it (AE#1260, proposed by hp561).**
   `LoadOptions.declaresDetectedPictureArea` samples up to 24 keyframes before the first init, within
   `pictureAreaDetectionBudgetSeconds` (default 3), and declares the area as a clean aperture only when the
@@ -113,6 +126,11 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+- **A live stall whose backlog arrives with the resume catches up even when the main thread was busy (AE#1328).**
+  The pending catch-up retired once the playhead it saw was one target duration past the stall. AVPlayer plays on
+  while the main thread is busy, so a check that ran a few seconds late retired a catch-up whose backlog was
+  already there, and the viewer stayed one backlog behind live. A catch-up whose backlog is in the segment cache
+  now waits for AVPlayer's edge, for up to four target durations; a quiet source still retires after one.
 - **Stopping an HDR session no longer holds the main thread while the scrub tone-map graph is freed (AE#1307, reported by RootBloader).**
   Freeing the graph waits for its worker threads, which took 685 ms on a Mac's main thread in an Instruments trace. `stop()`
   and `releaseScrubPreviewDecoders()` now drop the graph at once and free it on a background queue.
