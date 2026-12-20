@@ -1627,7 +1627,7 @@ Before the producer is built, the engine asks tvOS for eight output channels (`B
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `AETHER_BITSTREAM_START_MS` | 300 | Length of the silence, 0 to 2000 ms |
-| `AETHER_BITSTREAM_START_FILL` | pause bursts | `zeros` fills the silence with zeros |
+| `AETHER_BITSTREAM_START_FILL` | pause bursts | `zeros` fills the silence with zeros, and Remote IO's idle frames too |
 
 A Sonos Beam fell to "PCM 2.0" after zeros and held Dolby Digital Plus behind pause bursts. In mikhoeg-stack's own player, a Denon AVR-X1800H locked on DTS-HD behind zeros with the first burst 150 ms late, and fell to PCM behind pause bursts. Two receivers disagree, so the default stays until more say.
 

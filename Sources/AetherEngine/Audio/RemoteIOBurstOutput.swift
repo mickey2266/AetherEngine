@@ -351,9 +351,13 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         mach_timebase_info(&info)
         hostTicksPerSecond = 1e9 * Double(info.denom) / Double(info.numer)
         // A second of pause bursts for whenever nothing is due (zeros for eight channels, which have none).
+        // AETHER_BITSTREAM_START_FILL=zeros makes it zeros for two channels too, as for a run's start: on a
+        // Samsung HW-Q990F, E-AC-3 through Remote IO clicked once at each start, resume and seek with pause
+        // bursts here, where TrueHD, idle on zeros, started clean (AE#1302).
         let idleCount = Int(sampleRate)
-        let pattern = SoftwareBitstreamPassthrough.pauseBursts(frames: idleCount, channels: channels,
-                                                              gapSourceSamples: idleCount)
+        let pattern = (AudioOutput.burstSilenceIsZeros ? nil
+                       : SoftwareBitstreamPassthrough.pauseBursts(frames: idleCount, channels: channels,
+                                                                 gapSourceSamples: idleCount))
             ?? [UInt8](repeating: 0, count: idleCount * 2 * channels)
         ring = BurstRing(channels: channels, capacityFrames: Int64(Self.bufferSeconds * sampleRate),
                          idlePattern: pattern, toleranceFrames: Int64(Self.resyncTolerance * sampleRate))
