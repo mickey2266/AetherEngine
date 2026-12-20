@@ -56,6 +56,16 @@ the public-API contract.
 
 ### Changed
 
+- **Bitstream passthrough starts about 5 s sooner, and Remote IO idles on zeros (tvOS, AE#1302).** Through Remote IO
+  the MAT detour (4 s) and its 2 s settle are gone for stereo, a 0.5 s settle stays for the sample rate (eight
+  channels keep 2 s). The first burst goes out
+  0.6 to 0.8 s after the session is active instead of 6.2 s, and a Sonos Beam locked on DTS, AC-3 and E-AC-3 at
+  every start, pause and seek, also right after the Apple TV slept. Remote IO's idle frames (a pause, up to the next
+  preamble after a seek) are zeros instead of pause bursts, which a Samsung HW-Q990F clicked on and two Denons
+  stumbled over after a resume. Remote IO now starts, stops, takes the media clock (property 2024) and starts again,
+  the order that got DTS-HD at 192 kHz onto a Denon AVR-X1700H in a tester's probe. `AETHER_BITSTREAM_MAT_DETOUR`
+  and `AETHER_BITSTREAM_IDLE=pause` bring the old behaviour back for a receiver test.
+
 - **A language pick prefers lossless audio under `audioBridgeMode = .lossless` (AE#1303, proposed by secunit404).**
   A remux with an English AAC 5.1 listed before its English TrueHD 5.1 now opens on the TrueHD when the host
   asked for the lossless bridge. The rank comes after commentary, audio description and object audio, and
@@ -140,14 +150,6 @@ the public-API contract.
 
 ### Fixed
 
-- **Remote IO's idle frames are zeros in stereo too (fork, tvOS, experimental, AE#1302).** Remote IO played pause
-  bursts whenever nothing was due (a pause, right after a seek) for a two-channel stream. On a Samsung HW-Q990F,
-  E-AC-3 still played a short burst of static after each seek with #1336's zeros in front of the run, and played
-  clean with zeros here too. `AETHER_BITSTREAM_START_FILL=pause` brings the pause bursts back.
-- **Two-channel bursts on Remote IO skip the MAT detour (fork, tvOS, experimental, AE#1302).** The 4 s of Dolby MAT
-  before the first burst was measured on the renderer path. Two-channel bursts now go through Remote IO (#1336)
-  and skip it, as the eight-channel transport does, so they start about 4 s sooner.
-  `AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR` plays it anyway.
 - **7.1 on the software host played its side and rear surrounds swapped.** `AudioDecoder` writes FFmpeg's 7.1
   order (FL FR FC LFE BL BR SL SR) and stamped it `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), naming the back pair
   Ls/Rs. CoreAudio plays Ls/Rs from the side speakers and Rls/Rrs from the rears, so each pair came from the
