@@ -1572,7 +1572,7 @@ On the Samsung the HDMI side was the same for both players (eight channels, 192 
 
 Remote IO is built off the output's lock, on the first burst. The bursts that arrive while it is built wait for it, not in the renderer. If it does not start, the renderer gets those waiting bursts and plays every burst from then on. With Remote IO attached the renderer is muted for good, and a mute reaches Remote IO instead. If the session takes Remote IO away (an interruption, a media services reset), the renderer gets the bursts back, unmuted, from 300 ms past the clock on, and the log says `[RemoteIOBurst] lost`.
 
-**Why the renderer is left out.** On a directly connected Samsung HW-Q990F, mickey2266 got TrueHD and DTS-HD through only with the renderer getting nothing, the MAT detour skipped, and no channel preference left while Remote IO played (AE#1302). With the renderer playing a muted copy, tvOS keeps a playback mixer on the same output. The engine does all three for the eight-channel transport. `AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY` gives the renderer the muted copy again, to compare the two on a receiver.
+**Why the renderer is left out.** On a directly connected Samsung HW-Q990F, mickey2266 got TrueHD and DTS-HD through only with the renderer getting nothing, the MAT detour skipped, and no channel preference left while Remote IO played (AE#1302). With the renderer playing a muted copy, tvOS keeps a playback mixer on the same output. The engine does all three for the eight-channel transport. A two-channel stream forced onto Remote IO (`AETHER_BITSTREAM_REMOTEIO`) leaves the renderer out the same way. With the renderer's copy, E-AC-3 clicked once at each start, resume and seek on that soundbar. `AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY` gives the renderer the muted copy again, to compare the two on a receiver.
 
 **The first lock after a restart.** On that soundbar the first lock after an Apple TV restart or a soundbar power cycle used to need one play in another player. mickey2266 found two causes, and the engine handles both while Remote IO plays:
 
@@ -1623,7 +1623,7 @@ It is off by default because receivers differ. A Samsung HW-Q990F locked on True
 **Preparing the session.** `BitstreamOutput.prepare` runs before the first burst, in this order:
 
 1. The channel count. A stereo transport asks for two and clears the preference again, but only when the output runs another count. A preference of 0 keeps what the link carries, and after a 5.1 PCM movie that was six. On a Denon AVR-X1800H the six stayed through the MAT detour and the receiver stayed on Atmos. Asked for two first, ten starts in a row locked on DTS-HD, two of them right after PCM (mikhoeg-stack, AE#1302). The eight-channel transport always asks for eight and clears the preference again.
-2. The MAT detour, stereo only (above).
+2. The MAT detour, stereo only (above), and not when Remote IO plays the bursts (`AETHER_BITSTREAM_REMOTEIO`). It was measured on the renderer path, and Zappy, which writes two-channel bursts through Remote IO too, plays none (AE#1302). Not yet measured after a wake from sleep or a channel change, the cases it was built for. `AETHER_BITSTREAM_REMOTEIO_KEEP_DETOUR` plays it anyway, for a comparison.
 3. The sample rate, then a 2 s settle.
 
 **The start of a run.** The first 300 ms of every run (a start, a seek, a resume) go out as silence in place of the bursts, because the renderer fades in the first samples it plays and a faded burst reads as PCM. The silence is pause bursts by default. Two variables change it for receiver tests:
@@ -1631,7 +1631,7 @@ It is off by default because receivers differ. A Samsung HW-Q990F locked on True
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `AETHER_BITSTREAM_START_MS` | 300 | Length of the silence, 0 to 2000 ms |
-| `AETHER_BITSTREAM_START_FILL` | pause bursts | `zeros` fills the silence with zeros |
+| `AETHER_BITSTREAM_START_FILL` | pause bursts | `zeros` fills the silence with zeros, and Remote IO's idle frames too |
 
 A Sonos Beam fell to "PCM 2.0" after zeros and held Dolby Digital Plus behind pause bursts. In mikhoeg-stack's own player, a Denon AVR-X1800H locked on DTS-HD behind zeros with the first burst 150 ms late, and fell to PCM behind pause bursts. Two receivers disagree, so the default stays until more say.
 
