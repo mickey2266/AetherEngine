@@ -368,6 +368,31 @@ final class DocumentedConstantsTests: XCTestCase {
                          try documentation())
     }
 
+    /// docs/formats.md quotes how a raw live source that arrives in bursts is held.
+    func testBurstingRawLiveSourceMatchesDocumentation() throws {
+        XCTAssertEqual(LiveBurstCadenceMeter.minimumGapSeconds, 2)
+        let h = SoftwareLiveHoldback(deliveryUnitSeconds: 10, edgeCushionSeconds: 2.5)
+        XCTAssertEqual(h.joinLeadSeconds, 16)
+        XCTAssertEqual(h.resumeCushionSeconds, 12)
+        XCTAssertEqual(h.resumeCatchUpSpanSeconds, 28)
+        XCTAssertEqual(SoftwareLiveHoldback.initialCushionRingWindowSeconds(cushion: 2.5), 41)
+        XCTAssertEqual(SoftwareLiveJoinPolicy.flowingGrowthRatio, 0.5)
+        XCTAssertEqual(SoftwareLiveHoldback.assumedBurstUnitSeconds, 10)
+        XCTAssertEqual(SoftwareLiveHoldback(deliveryUnitSeconds: SoftwareLiveHoldback.assumedBurstUnitSeconds).joinLeadSeconds, 16)
+        XCTAssertEqual(LiveEdgePolicy.burstHoldBackSeconds(unitSeconds: 10, targetDuration: 3), 16)
+        XCTAssertEqual(LiveBurstCadenceMeter.continuousProofSeconds, 12)
+        let docs = try documentation()
+        assertDocumented("The longest recent gap of 2 s or more becomes the source's delivery unit", docs)
+        assertDocumented("a 16 s join lead, a rebuffer that resumes at 12 s ahead, and no catch-up unless the picture falls more than 28 s behind", docs)
+        assertDocumented("(`SoftwareLiveJoinPolicy.flowingGrowthRatio`, 0.5)", docs)
+        assertDocumented("taken as bursting with a 10 s unit (`SoftwareLiveHoldback.assumedBurstUnitSeconds`)", docs)
+        assertDocumented("the loopback serves a 16 s HOLD-BACK (`LiveEdgePolicy.burstHoldBackSeconds`: `1.5 x unit + 1 s`, at least one unit plus one TARGETDURATION plus 2 s", docs)
+        assertDocumented("A source that delivers 12 s without a gap, at about real time, is remembered as continuous.", docs)
+        XCTAssertEqual(LiveBurstCadenceMeter.maximumGapSeconds, 30)
+        assertDocumented("A silence over 30 s (`LiveBurstCadenceMeter.maximumGapSeconds`) is an outage", docs)
+        assertDocumented("(41 s for a 2.5 s cushion)", docs)
+    }
+
     /// docs/formats.md quotes the two bounds of the dual-reader merge (a demuxed audio rendition
     /// across an SSAI seam).
     func testDualSourceSeamBoundsMatchDocumentation() throws {

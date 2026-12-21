@@ -3301,6 +3301,13 @@ public final class AetherEngine: ObservableObject {
     /// steps down to its core): the next
     /// reconcile rebuilds even though the track stays on passthrough.
     var bitstreamTransportChangedUnderHost = false
+    /// What was refused when the built producer's transport stepped down to the next one or to decoding, until a rebuild
+    /// takes it along. Other rebuilds (Remote IO lost, an interruption's end) ask tvOS afresh.
+    var bitstreamStepDownRefusals: Set<BitstreamTransport> = []
+    /// The same, handed to the one load that rebuild starts. That load would ask for them again, build the
+    /// same producer and rebuild forever. Set right before the rebuild and cleared after it, so no other
+    /// title's load can take it.
+    var bitstreamRefusedForRebuild: Set<BitstreamTransport> = []
     /// Remote IO failures under bursts for one source (`noteBitstreamOutputFailure`). Not cleared per load,
     /// since the rebuild it asks for is a load of the same source.
     var bitstreamOutputFailures: (source: String, count: Int)?
@@ -3539,6 +3546,11 @@ public final class AetherEngine: ObservableObject {
     /// Test seam: suspends at the start of `loadSoftware` before host creation so tests can exercise
     /// pre-host supersession while `loadSoftware` owns `preopenedDemuxer`.
     var beforeSoftwareHostBuildForTesting: (@MainActor () async -> Void)?
+    /// Test seam: off joins a raw live source as before burst joins, on both routes. The software path
+    /// sizes a cushion-only ring as the cushion plus its margin and never starts deep for a source that
+    /// stopped flowing; the loopback serves its first manifest without judging that. A short fixture
+    /// that goes quiet on purpose can then still overrun the ring (AE#1267).
+    var liveBurstJoinsForTesting = true
     /// Test seam: suspends at the start of `loadAudio` before host creation so tests can exercise
     /// pre-host supersession while `loadAudio` owns `preopenedDemuxer`.
     var beforeAudioHostBuildForTesting: (@MainActor () async -> Void)?
@@ -5976,7 +5988,9 @@ public final class AetherEngine: ObservableObject {
         loadedOptions = options
         // AE#1260: a rebuild of the same source declares the box the first session showed.
         if !loadKeepsDynamicRange { detectedPictureArea = nil }
-        bitstreamCheckedTransports = [:]
+        bitstreamCheckedTransports = Dictionary(uniqueKeysWithValues: bitstreamRefusedForRebuild.map { ($0, false) })
+        bitstreamRefusedForRebuild = []
+        bitstreamStepDownRefusals = []
         bitstreamTransportChangedUnderHost = false
         bitstreamRemoteIORetryOwed = false
         // Kept across a rebuild of the same source, which is what the first failure asks for.
@@ -10817,9 +10831,11 @@ public final class AetherEngine: ObservableObject {
         outcome == .lastOut(releaseSession: true)
     }
 
-    /// Sodalite#175: a scheduled release is stale once another engine has joined in the meantime.
-    nonisolated static func releaseStillWanted(coordinatorIsEmpty: Bool) -> Bool {
-        coordinatorIsEmpty
+    /// A scheduled release is stale once another engine has joined in the meantime (Sodalite#175) or this one
+    /// started a newer load. `generation` is nil when the host let the engine go right after `stop()`: that
+    /// engine loads nothing any more, so its release still runs (AE#1302).
+    nonisolated static func releaseStillWanted(coordinatorIsEmpty: Bool, scheduledAt: UInt64, generation: UInt64?) -> Bool {
+        coordinatorIsEmpty && (generation == nil || generation == scheduledAt)
     }
 
     #if os(iOS) || os(tvOS)
@@ -10879,10 +10895,11 @@ public final class AetherEngine: ObservableObject {
     private func scheduleAudioSessionDeactivation() {
         let generation = loadGeneration
         audioSessionDeactivationTask = enqueueAudioSessionTransition { [weak self] in
-            guard let self else { return }
-            guard !Task.isCancelled, await self.loadGeneration == generation else { return }
-            guard await Self.releaseStillWanted(coordinatorIsEmpty: SharedOutputCoordinator.shared.isEmpty) else {
-                EngineLog.emit("[SharedOutput] release dropped: another engine joined before it ran", category: .engine)
+            guard !Task.isCancelled else { return }
+            let current = await self?.loadGeneration
+            guard await AetherEngine.releaseStillWanted(coordinatorIsEmpty: SharedOutputCoordinator.shared.isEmpty,
+                                                        scheduledAt: generation, generation: current) else {
+                EngineLog.emit("[SharedOutput] release dropped: a newer load or another engine came first", category: .engine)
                 return
             }
             AetherEngine.deactivateSharedAudioSession()

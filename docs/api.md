@@ -1957,6 +1957,8 @@ Where the engine cuts the segments itself, each segment is a whole GOP, and the 
 - **What it costs.** On a source with a backlog, the first picture comes later by the time the backlog takes to land, plus the 0.25 s it takes to see the read rate calm. A backlog that cannot move the start still waits until its rate can be read, and one that slows during the wait has waited up to 1.5 s for nothing. And a session that starts near the live point has less received media ahead of it to play through a source freeze: the same runway a host's Jump to Live (`seekToLiveEdge()`) leaves today.
 - **Not covered.** Rejoins (which already leave the placement to AVPlayer), a load with a start position (its seek stays), `.standard`, an ingested HLS source and a session with `liveEdgeCushionSeconds` join as before.
 
+- **A source that bursts after its backlog.** The same wait also runs for a join that has to tell whether the source still flows once its backlog has landed, including `.standard` and a session with `liveEdgeCushionSeconds`. That covers a raw stream from an origin the engine has not seen yet, or one remembered as bursting. A source that has stopped is served a deeper HOLD-BACK so its next burst does not find AVPlayer dry ([formats.md › Raw MPEG-TS that arrives in bursts](formats.md#raw-live-mpeg-ts-and-the-live-join)). Only the wait runs then. The placement above stays as it was for those joins.
+
 Nothing for the host to do. Mechanism: [architecture-native.md › Joining after a connect backlog](architecture-native.md#joining-after-a-connect-backlog). Measured: [measurements.md › Live join: a connect backlog on a raw stream](measurements.md#live-join-a-connect-backlog-on-a-raw-stream).
 
 #### An ingested HLS upstream: sealing over the whole upstream segment
@@ -2519,6 +2521,7 @@ The centers are process-wide. The engine writes `MPNowPlayingInfoCenter.default(
 - Set it true only when the app owns the session outright. The engine then releases it on a genuine final teardown: `stop()`, never a reload, handoff or live retune.
 - Final means `stop()` with its default `resetDisplayCriteria: true`, or any `stop(...)` with `finalTeardown: true`. A `stop(resetDisplayCriteria: false)` alone is a handoff and keeps the session; see [Loading](#loading).
 - With several engines in one process, the last one to stop releases it. A stop while another engine is still active keeps the session and logs `[SharedOutput] ... still active, session kept`.
+- The release runs shortly after `stop()` returns. You can let the engine go right away, it still happens (up to 7.85.0 it was dropped then, AE#1302).
 
 ### Host-managed renderer audio activation
 
@@ -3546,7 +3549,7 @@ Per route:
 
 - **Loopback:** raises the served `HOLD-BACK` and the first-serve gate, sets the minimum for `.fastZap`'s bounded start, and extends the first-serve deadline. The gate is waited out before the item is attached, so AVPlayer's playlist timer (about 20 s on tvOS) never runs during it (AE#851).
 - **Software path:** sets the join lead, the landing holdback, and the cushion a rebuffer refills before resuming. Without `dvrWindowSeconds` the host keeps a packet ring that deep but still publishes no rewind window, so seeks stay refused.
-- **Software path, ring depth:** without `dvrWindowSeconds` that ring is the cushion plus 15 s deep. A rebuffer never waits for more media than the ring can hold: its resume target, which grows with the source's delivery unit and with any stall the source has had, is capped 2 s under the ring's depth (AE#1267). A playhead the ring has already dropped (a long pause, or a hold past the ring) moves to the keyframe at the join lead behind the newest media, never further back than the ring reaches, and plays on from there. The oldest keyframe would be the next one the ring drops.
+- **Software path, ring depth:** without `dvrWindowSeconds` that ring starts deep enough for a join on a source that delivers in 10 s bursts: the join lead plus one burst plus 15 s (41 s for a 2.5 s cushion), or the cushion plus 15 s when that is deeper. The ring fills while the connect burst lands, before the join knows how the source delivers, so a shallower one would already have dropped the keyframe a deep start needs. A source with longer bursts grows it further. A rebuffer never waits for more media than the ring can hold: its resume target, which grows with the source's delivery unit and with any stall the source has had, is capped 2 s under the ring's depth (AE#1267). A playhead the ring has already dropped (a long pause, or a hold past the ring) moves to the keyframe at the join lead behind the newest media, never further back than the ring reaches, and plays on from there. The oldest keyframe would be the next one the ring drops.
 - **`nativeRemoteHLS`:** sets `AVPlayerItem.configuredTimeOffsetFromLive`, kept across stalls and never below the origin's `recommendedTimeOffsetFromLive`.
 
 #### `objectAudioRendering`

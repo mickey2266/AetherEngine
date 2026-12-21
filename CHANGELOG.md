@@ -18,6 +18,32 @@ the public-API contract.
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
 
+- **Raw live MPEG-TS that arrives in bursts no longer stalls, on either route.** A panel that sent 10 s of media
+  every 10 s was treated as continuous. The software path joined 4 s behind the newest media and moved back there
+  after every rebuffer, so it stalled at every burst; the loopback served a 9 s HOLD-BACK and stalled now and then.
+  A source that no longer flows once its connect burst has landed now starts 16 s back on the software path and is
+  served a 16 s HOLD-BACK on the loopback, decided at the moment the join decided anyway. The real gap between
+  bursts is measured and sizes the software holdback, and each origin's rhythm is remembered across launches, so
+  the next zap on the same panel starts at the right depth. A continuous source starts where it did. Measured:
+  no stall, first picture 0.57 to 0.94 s (before: 0.79 s software, 2.05 s loopback). Reported on Discord.
+
+- **TrueHD passthrough no longer drops out in loud passages (tvOS, experimental, AE#1302, found by bobsupra).** A
+  TrueHD burst was moved to its container stamp whenever the two were more than 5 ms apart. Inside a MAT frame that
+  is normal: the bitrate moves the access units by up to 75 ms. The move left a hole in the MAT stream or overwrote
+  the end of the last frame, and soundbars lost their Atmos lock at the same spot on every play. TrueHD bursts now
+  stay back to back, and only a cut in the container (by its own length) or a drift over 100 ms moves them.
+
+- **`deactivatesAudioSessionOnStop` works when the host lets the engine go right after `stop()` (AE#1302, found by
+  bobsupra).** The queued release needed the engine alive and was dropped without a log line.
+
+- **DTS-HD over eight channels falls back to stereo DTS-HD instead of decoding (tvOS, experimental, AE#1302, log
+  from FunnyBoy).** When the session refused eight channels during a load, the packer kept writing eight, Remote IO
+  could not start on the stereo output, and the source decoded. The session now rebuilds with the right packer.
+
+- **Eight channels hold on a route that falls back to stereo (tvOS, experimental, AE#1302).** A Samsung HW-Q995GF
+  gave eight channels while asked and two as soon as the preference was cleared. The preference now stays there. Not
+  confirmed on the soundbar yet.
+
 ## [7.85.0] - 2026-12-21
 
 ### Added

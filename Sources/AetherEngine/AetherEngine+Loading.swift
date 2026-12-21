@@ -2274,10 +2274,13 @@ extension AetherEngine {
         // seek to its head (see `LiveReloadPolicy.skipInitialSeek`).
         var defersLiveMountSeek = false
         if isLive, let provider = nativeVideoSession?.provider {
-            if LiveReloadPolicy.holdsFirstServeForConnectBacklog(
-                isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition) {
+            let initialJoin = LiveReloadPolicy.holdsFirstServeForConnectBacklog(
+                isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition)
+            if initialJoin {
                 defersLiveMountSeek = provider.armConnectBacklogHold()
             }
+            provider.armBurstJoin(origin: LiveSourceCadenceMemory.originKey(for: url),
+                                  probes: initialJoin && liveBurstJoinsForTesting)
             await Self.awaitFirstLiveWindow(provider)
             try checkLoadCurrent(generation)
             if defersLiveMountSeek {
@@ -2403,8 +2406,13 @@ extension AetherEngine {
                       fallback.codec != codec else { break }
                 EngineLog.emit("[Passthrough] \(codec) goes as \(fallback.codec): the session did not take "
                                + "\(transport)", category: .engine)
-                // Mid-session the host still holds the old producer; reconcile rebuilds it.
-                if state != .loading, sessionSendsBitstream { bitstreamTransportChangedUnderHost = true }
+                // A host that is already built holds the old producer; reconcile rebuilds it, at the end of
+                // the load when one is running (a software load builds its host first, AE#1099). A HW-Q995GF
+                // got eight-channel bursts on a stereo output that way, and the source decoded.
+                if sessionSendsBitstream {
+                    bitstreamTransportChangedUnderHost = true
+                    bitstreamStepDownRefusals = Set(bitstreamCheckedTransports.filter { !$0.value }.keys)
+                }
                 (codec, sourceRate) = fallback
                 transport = codec.transport(sourceSampleRate: sourceRate)
                 ready = await prepareBitstreamTransport(transport, generation: generation)
@@ -2420,6 +2428,11 @@ extension AetherEngine {
             // The session runs at another rate or channel count than the bursts need, and the renderer
             // would resample them into noise. The track decodes; the activation below is the decoded one.
             bitstreamCheckedTransports[transport] = false
+            // A host that is already built still sends: the rebuild that stops it has to know the refusal, or
+            // its load is granted eight channels again, builds the same producer and never settles.
+            if sessionSendsBitstream {
+                bitstreamStepDownRefusals = Set(bitstreamCheckedTransports.filter { !$0.value }.keys)
+            }
             EngineLog.emit("[Passthrough] \(codec) decodes: the session did not take \(transport)", category: .engine)
             await performRendererAudioSessionActivation { BitstreamOutput.restoreSampleRate() }
         }
@@ -2704,6 +2717,8 @@ extension AetherEngine {
         if isLive {
             host.liveEdgeCushionSeconds = loadedOptions.liveEdgeCushionSeconds
             host.recordingLookbackSeconds = loadedOptions.recordingLookbackSeconds
+            host.liveCadenceOrigin = LiveSourceCadenceMemory.originKey(for: url)
+            host.handlesBursts = liveBurstJoinsForTesting
         }
         // AE#813: a live ingest delivers whole segments, and the host's holdback follows their length.
         if isLive, let ingest = customReader as? LiveIngestSourceInfo {
