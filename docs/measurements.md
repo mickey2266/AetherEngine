@@ -715,6 +715,39 @@ Current rule: [architecture-software.md › VideoToolbox output metadata](archit
 
 The check: the metadata on an unchanged picture switched every 3 s between a 1000 and a 4000 nit set. Filmed with the exposure locked, the ratio of the 4000 to the 1500 nit patch followed each switch about 2 s later, as it does when AVPlayer switches between a 1000 and a 4000 nit clip. Numbers and method: [`Probes/HDR10PassThrough`](../Probes/HDR10PassThrough/README.md), with the probe described in [architecture-software.md › HDR10 pass-through probe](architecture-software.md#hdr10-pass-through-probe). Also found: VideoToolbox attaches no HDR10 metadata to the frames it decodes, so the software path sent none.
 
+### Colour space on SDR software frames
+
+Measured on 2026-12-18 on a MacBook Air (M4, built-in P3 display, macOS 27.2.1): H.264 test clips of 24 grey steps and 16 colours, BT.709 video range unless noted, played on the software route with and without the colour space on the frame, and by AVPlayer. It decided that an SDR frame of the software decoder carries the space.
+
+Current rule: [architecture-software.md › VideoToolbox output metadata](architecture-software.md#videotoolbox-output-metadata).
+
+Values read off a window capture, sRGB, 0 to 255:
+
+| Source value | Tags only | Tags and space | AVPlayer |
+|---|---|---|---|
+| 11.6 | 1.6 | 8.8 | 8.8 |
+| 25.6 | 12.6 | 27.0 | 27.0 |
+| 48.9 | 37.9 | 56.0 | 56.0 |
+| 90.8 | 82.1 | 102.0 | 102.0 |
+| 167.7 | 163.0 | 177.0 | 177.0 |
+| 140/92/69 | 133/83/59 | 150/103/78 | 150/103/78 |
+
+- An untagged HD clip, a full-range clip, an SDR BT.2020 clip and an interlaced HD clip with no colour tags change the same way. The interlaced one does so from either deinterlacer. An interlaced HD clip that names only its matrix does too.
+- Interlaced clips tagged BT.709, and an interlaced SD clip with no tags, read the same before and after from the GPU deinterlacer. The space it writes on those draws like the decoder's.
+- Clips with BT.470 tags did not, because the GPU deinterlacer makes their space from a gamma level (2.8 for PAL, 2.2 for NTSC). The decoder now replaces it. A source grey of 48.9:
+
+  | Clip | Deinterlacer's space | Tags' space | AVPlayer |
+  |---|---|---|---|
+  | PAL, interlaced | 25.1 | 56.0 | 64.0 |
+  | NTSC, interlaced | 44.9 | 56.0 | 64.0 |
+  | PAL or NTSC, progressive | none written | 56.0 | 64.0 |
+
+- A clip with BT.470 tags that starts progressive and turns interlaced stopped on one picture while the gamma level was on the frames. It plays on without it.
+- A clip tagged SMPTE 170M in all three drew like AVPlayer without the space too, so there it changes nothing.
+- The luma codes that reach the layer are the file's own in every case. Only the drawing differs.
+- The space CoreVideo makes from BT.709 tags is close to a 1.96 power curve, so AVPlayer itself draws the middle greys lighter than their sRGB value. `CGColorSpace.itur_709` draws the same as no space.
+- macOS only. tvOS and iOS have not been measured.
+
 ### Per-frame cost of the software path (AE#957)
 
 Measured on an Apple TV 4K (A12, tvOS 27.2) on 2026-11-13 with `AetherEngine.runPerFrameBenchmarks`, 4K P010, 300 runs per case.
@@ -807,6 +840,24 @@ Measured on an Apple TV 4K (A12, tvOS 27.2.1) on 2026-11-15 with `AetherEngine.r
 - Before the fix, playback of a 720p SDR clip with `upscalesLowResolutionVideo` failed three frames, switched the stage off and reloaded on the native path: no upscaling at all. The stage then dropped the ML pass and carried on with MetalFX alone, the scaler the automatic stage ran at the time; since 2026-12-12 it carries on with Lanczos-3 alone ([architecture-software.md › Low-resolution upscaling](architecture-software.md#low-resolution-upscaling)). The same 20 s clip at 23.976 fps then played upscaled to the end, 0 dropped frames, at 28.9 to 30.3 ms per frame (26.2 to 27.6 ms GPU) over 48-frame windows.
 - Playback costs half again what the bench measures (29.5 against 19.6 ms): the GPU lowers its clock under a regular load that leaves it idle part of each frame, as `FrameUpscaler.budgetFraction` describes.
 - The frame chain cases in the same run matched the earlier A12 numbers within 3%.
+
+### Line-art rungs on an M1 (AE#1317)
+
+Measured on a MacBook Air (M1, 8-core GPU, 8 GB, macOS 27.2.1) on 2026-12-21 with `aetherctl bench --iterations 60`, release build, each to a 3840x2160 display. **The medium rungs fit film rates there, mode A large does not reliably: 36.1 ms against a 37.5 ms budget at 23.976.**
+
+| Case | Rung | Wall median (us) | GPU median (us) |
+|---|---|---|---|
+| `upscale: 1080p to 2160p, line art` | upscale only, small | 5599 | 5034 |
+| `upscale: 1080p to 2160p, line art with restore` | restore, small (the default) | 10792 | 10083 |
+| `upscale: 1080p to 2160p, line art M` | upscale only, medium | 11437 | 10731 |
+| `upscale: 1080p to 2160p, line art M with restore` | restore, medium | 22746 | 21876 |
+| `upscale: 1080p to 2160p, line art L` | upscale only, large | 19135 | 18473 |
+| `upscale: 1080p to 2160p, line art L with restore` | restore, large | 36900 | 36105 |
+| `upscale: 720p to 2160p, line art L with restore` | restore, large, then bilinear | 18846 | 18117 |
+
+- The times follow the networks' multiply-adds per pixel (`LineArtNetwork.multiplyAdds`): the small upscale is 972, mode A large 8352, and the GPU time grows by 7.2x for 8.6x the work.
+- The base M1 is 1.5 to 1.7 times as fast as an A15 Apple TV on the small rungs (5.0 against 8.6 ms, 10.1 against 15.6 ms).
+- The Lanczos case in the same run took 0.74 ms GPU, so line art costs 7 to 50 times as much.
 
 ### Hardware decode under the upscaler (Sodalite#276)
 
@@ -1173,6 +1224,16 @@ Current rule: [architecture-software.md › Audio channel layout and timestamps]
 - mixed a 2.1 LFE into both channels instead of dropping it.
 
 Only 5.0 and 5.1 lined up, which is why nobody noticed. The two functions now live side by side, and a test holds them against each other twice: once structurally, and once by rendering each channel through a real downmix. 6.1 is the one channel count CoreAudio has no matching tag for, so the resampler is pointed at 6.1(back) rather than leaving the common tags for a `UseChannelDescriptions` layout.
+
+**7.1's side and back pairs were still swapped (2026-12-20, AE#1313).** That fix stamped 7.1 as `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs) on FFmpeg's FL FR FC LFE BL BR SL SR, so CoreAudio took the back pair for the surrounds and the side pair for the rear surrounds. The downmix check passed because a stereo downmix places both pairs alike. Heard by jwinhd-tech with a 7.1 channel-ID clip on a Dolby Vision Profile 7 FEL picture (software host), Apple TV into a Sonos Beam Ultra with two rear speakers:
+
+| Channel | Native route | Software host, `MPEG_7_1_C` |
+| --- | --- | --- |
+| Side left, side right | the bar and that side's rear | that side's rear only |
+| Back left, back right | that side's rear only | the bar and that side's rear |
+| Front left, centre, front right | in place | in place |
+
+With `WAVE_7_1` (L R C LFE Rls Rrs Ls Rs) every channel played where it does on the native route. The test pins the two pairs by label.
 
 ### Parked video read wait
 

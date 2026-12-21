@@ -462,6 +462,10 @@ extension AetherEngine {
         #endif
         host.pictureInPictureActive = pictureInPictureActive
         host.backgroundAudioAllowed = backgroundPlaybackEnabled
+        host.onLeftEnd = { [weak self, weak host] itemSeconds in
+            guard let self, let host, self.nativeHost === host else { return false }
+            return self.resumeAfterExternalSeekPastEnd(host: host, itemSeconds: itemSeconds)
+        }
         host.onVideoPresentationRecovery = { [weak self, weak host] action, position in
             guard let self, let host, self.nativeHost === host,
                   self.state == .playing, !self.pictureInPictureActive,
@@ -2167,7 +2171,10 @@ extension AetherEngine {
                         isPlaying: host.timeControlStatus == .playing,
                         clockAtFailure: clockAtFailure,
                         clockNow: host.renderedTime) else { return }
-                    let position = host.renderedTime
+                    let sessionItemSeconds = Self.itemDeathSessionItemSeconds(
+                        display: self.positionForSessionRebuild, isLive: self.isLive,
+                        origin: self.sourcePresentationOrigin, playlistShift: self.playlistShiftSeconds)
+                    let position = Self.itemDeathPosition(rendered: host.renderedTime, session: sessionItemSeconds)
                     guard self.itemDeathReviveGate.admit(position: position) else {
                         EngineLog.emit(
                             "[AetherEngine] #93 item death (failedToPlayToEndTime) at "
@@ -2388,19 +2395,19 @@ extension AetherEngine {
             var transport = codec.transport(sourceSampleRate: sourceRate)
             let generation = loadGeneration
             var ready = await prepareBitstreamTransport(transport, generation: generation)
-            // Eight channels granted but not taken: DTS-HD still fits the stereo transport.
-            if !ready, loadGeneration == generation, codec == .dtsHDHighBitRate {
+            // A transport the session did not take steps down to the next one the policy still sends:
+            // DTS-HD from eight channels to stereo, then to its core at 48 kHz for a sink capped there.
+            while !ready, loadGeneration == generation {
                 bitstreamCheckedTransports[transport] = false
-                if let fallback = bitstreamPassthroughCodec(audioSourceStreamIndex: audioSourceStreamIndex),
-                   fallback.codec == .dtsHD {
-                    EngineLog.emit("[Passthrough] DTS-HD goes in stereo: the session did not take \(transport)",
-                                   category: .engine)
-                    // Mid-session the host still holds the eight-channel producer; reconcile rebuilds it.
-                    if state != .loading, sessionSendsBitstream { bitstreamTransportChangedUnderHost = true }
-                    (codec, sourceRate) = fallback
-                    transport = codec.transport(sourceSampleRate: sourceRate)
-                    ready = await prepareBitstreamTransport(transport, generation: generation)
-                }
+                guard let fallback = bitstreamPassthroughCodec(audioSourceStreamIndex: audioSourceStreamIndex),
+                      fallback.codec != codec else { break }
+                EngineLog.emit("[Passthrough] \(codec) goes as \(fallback.codec): the session did not take "
+                               + "\(transport)", category: .engine)
+                // Mid-session the host still holds the old producer; reconcile rebuilds it.
+                if state != .loading, sessionSendsBitstream { bitstreamTransportChangedUnderHost = true }
+                (codec, sourceRate) = fallback
+                transport = codec.transport(sourceSampleRate: sourceRate)
+                ready = await prepareBitstreamTransport(transport, generation: generation)
             }
             // Mid-session (an interruption's end) a host may already send; the owed reconcile stops it
             // when the session no longer runs at its rate.
@@ -2441,7 +2448,7 @@ extension AetherEngine {
     /// rewriting samples, and on live sessions, which the factory always decodes.
     var bitstreamPolicy: BitstreamPassthroughPolicy {
         guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
-              (desiredRate ?? 1) == 1, bitstreamPolicyRouteIsHDMI,
+              (desiredRate ?? 1) == 1, bitstreamPolicyRouteIsHDMI, !bitstreamOutputGaveUp,
               !(bitstreamContinuousAudio ?? BitstreamOutput.reportsMoreThanEightChannels) else { return .off }
         return BitstreamPassthroughPolicy(codecs: loadedOptions.audioBitstreamPassthroughCodecs,
                                           dtsHDOverHighBitRate: BitstreamPassthroughPolicy.dtsHDOverHighBitRateRequested(by: loadedOptions),
@@ -2689,6 +2696,7 @@ extension AetherEngine {
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.bitstreamPassthrough = bitstreamPolicy
+        host.bitstreamOutputFailed = bitstreamOutputFailureReporter(for: host)
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio
         host.setAudioDelay(loadedOptions.audioDelaySeconds)   // AE#464: before the decoder opens
         host.audioShaping = loadedOptions.audioShaping        // AE#923: likewise
@@ -2992,6 +3000,7 @@ extension AetherEngine {
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio
         host.bitstreamPassthrough = bitstreamPolicy
+        host.bitstreamOutputFailed = bitstreamOutputFailureReporter(for: host)
         self.audioHost = host
         startNowPlayingPublisher(.audioFFmpeg, sessionCenter: nil)
         applyDesiredVolume(to: host)
@@ -3213,6 +3222,19 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] reload superseded before start; ignored", category: .engine)
             return nil
         }
+        // AE#1338: a switch decides passthrough again, the way `load` does. A title that started on a decoded
+        // track (TrueHD left out, played native) moves to the software host for a track it may send. Asked
+        // first, since it waits on the audio session: a stop or load meanwhile supersedes the switch, and
+        // the playhead is read after it. It pauses the native item, so the transport intent is read before.
+        let resumeIntentBeforeProbe = resumePlaying ?? sessionRebuildResumesPlaying
+        let switchSendsBitstream = await audioSwitchTakesBitstream(
+            to: audioStreamIndex, onNativeVideoHost: playbackBackend == .native && !loadedOptions.audioOnly,
+            transcodes: sessionVideoTranscodeCodec != nil)
+        guard loadGeneration == expectedGeneration, loadedURL != nil else {
+            EngineLog.emit("[AetherEngine] reload superseded while the bitstream route was checked; ignored",
+                           category: .engine)
+            return nil
+        }
         // AE#1100: a live URL that replays its session when opened twice gets a fresh one from the host.
         let url = urlForLiveReopen(of: url, site: "session rebuild")
         // #227 round 2: this is a session-preserving rebuild exactly like `reloadAtCurrentPosition`'s
@@ -3290,7 +3312,7 @@ extension AetherEngine {
         // Audit LIF-102: read before `.loading`, which is the state this rebuild is about to hide the
         // session's transport behind. The audio pick never wrote it into `loadedOptions.autoplay`
         // (that is the mount flag there), so the rebuild used to end in an unconditional `play()`.
-        let resumesPlaying = resumePlaying ?? sessionRebuildResumesPlaying
+        let resumesPlaying = resumeIntentBeforeProbe
         state = .loading
         // AE#464 round 2: this branch reaches `loadSoftware` / `loadNative` rather than `load`, so it
         // parks its own rebuild position for anything that stacks behind it. Round 3 parks the
@@ -3331,15 +3353,18 @@ extension AetherEngine {
                     .refuses(codec, at: Self.monotonicSeconds()) ?? false
             } ?? false)
         let preservedTranscodeReceiverAtLoad = preservedVideoTranscode != nil ? transcodeRouteReceiverAtLoad : nil
-        let targetSoftwarePath = preferenceRoutesSoftware || (sessionTranscode != nil && preservedVideoTranscode == nil)
+        let targetSoftwarePath = Self.audioSwitchTargetsSoftwarePath(
+            preferenceRoutesSoftware: preferenceRoutesSoftware, switchSendsBitstream: switchSendsBitstream,
+            transcodeDropped: sessionTranscode != nil && preservedVideoTranscode == nil)
         if sessionTranscode != nil, preservedVideoTranscode == nil {
             EngineLog.emit("[AirPlay] reload: the transcode route no longer applies to this session; "
                            + "rebuilding on the software host", category: .engine)
         }
         if targetSoftwarePath != wasOnSoftwarePath {
             EngineLog.emit(
-                "[AetherEngine] #461: reload re-routing this session native -> software on the host's "
-                + "preference (custom source: \(isCustomSource))",
+                "[AetherEngine] #461: reload re-routing this session native -> software on "
+                + (switchSendsBitstream ? "an audio switch to a bitstream track (AE#1338)" : "the host's preference")
+                + " (custom source: \(isCustomSource))",
                 category: .engine
             )
         }
