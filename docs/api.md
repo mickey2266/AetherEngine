@@ -213,6 +213,8 @@ A read failure on a software live source, including an interrupted verified repl
 
 ### `.ended` is terminal
 
+`.ended` is terminal for the engine's own calls. One exception is below.
+
 **What the host must do:** to replay, call `load(...)` again.
 
 `.ended` means the source played to completion, on any backend. It is not a pause at the last frame:
@@ -221,6 +223,10 @@ A read failure on a software live source, including an interrupted verified repl
 - `play()` and `togglePlayPause()` do not revive the session
 
 This is on purpose: a play press racing a host's end card must not quietly restart a finished session (#63/#164).
+
+**The one way out: a seek on the AVPlayer itself** (native route, AE#1353). AVKit's scrubber, the native PiP window, or a host calling `currentAVPlayer.seek(to:)` can move an ended item back. Once the item stands more than 2 s from where it ended, the state follows the transport again: `.paused`, `.playing` when the player rolls, or `.loading` while it waits for data. The next end publishes `.ended` again.
+
+**What the host must do:** treat leaving `.ended` as the viewer dismissing the end. Close the end card, cancel an autoplay countdown, and keep end handling (marking watched, advancing) safe to run a second time for the same item.
 
 A VOD **parked at its final frame** without having ended (scrubbed or paused there) is a different case. It does resume: `play()` rewinds to the start first.
 
@@ -498,7 +504,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 | `AetherEngineError.sessionNotReloadable(_:)` | there is no session, or the source is a custom `IOReader` that reported itself non-seekable and cannot be reopened at the current position. Its `SessionReloadRefusal` says which (`.noActiveSession` / `.customSourceNotSeekable`); a correction can also throw the cases below. |
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
-| `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo` or `upscalesFullHDVideo` on, or changes `upscaleScaler` while the former is on (AE#1039), or changes `ewaLanczos` while a Lanczos plan can run (AE#1229), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
+| `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo` or `upscalesFullHDVideo` on, or changes `upscaleScaler` while the former is on (AE#1039), or changes `lineArt` while the line-art scaler is chosen (AE#1317), or changes `ewaLanczos` while a Lanczos plan can run (AE#1229), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.videoProcessingRouteNeedsFreshLoad)` | the correction turns `videoProcessing` on, or changes its target while it is on, for a custom `IOReader` session (#957). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.untaggedVideoColorNeedsFreshLoad)` | the correction changes `untaggedVideoColor` for a custom `IOReader` session (AE#1103). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.demuxedAudioLiveIsNativeOnly)` | the correction moves a demuxed-audio live session onto the software path. The side-audio merge does not exist there, so it would play silent. |
@@ -1340,6 +1346,8 @@ The target is shown only for a hold the engine will actually end: after the sess
 - `.deferred`: a seek the session could not take yet. This is where the engine publishes an optimistic `currentTime` for a position nothing has reached.
 - `.remoteCommand`: a skip or a position change from the system (Control Center, the lock screen, the iPhone Remote, AirPods) that the engine carried out itself. That happens on a route where the engine owns Now Playing and `nowPlayingCommandInterceptor` did not take the command. A command the host handles, or one AVKit answers on a route the engine does not own, never shows up here.
 - `.pictureInPicture`: a skip button in the software route's PiP window (`softwarePiPSource`). On the native route AVKit seeks the player itself, and the engine sees no seek.
+
+A seek made directly on the AVPlayer publishes nothing when no producer restart follows: on `remoteBypass`, and on loopback when the target is already loaded. The engine does not infer such seeks from `AVPlayerItem.timeJumpedNotification`. On a paused item it fires with no seek when an output is attached or removed (entering PiP does that), and one seek can fire it twice (AE#1315).
 
 Use it where the moment `$isSeeking` turns false matters. A plain Boolean cannot say whether a seek landed, gave up, or was superseded, and a `.stalled` seek can still land later under the same id.
 
@@ -2537,7 +2545,7 @@ The centers are process-wide. The engine writes `MPNowPlayingInfoCenter.default(
 
 ## Stills and thumbnails
 
-Two families: cache-backed stills from the active session (no second connection), and `FrameExtractor` for stills off playback.
+Two families: cache-backed stills from the active session (no second connection), and `FrameExtractor` for stills off playback. A screenshot of the frame on screen has its own call, see [The frame on screen](#the-frame-on-screen).
 
 ### Stills from the active session
 
@@ -2608,6 +2616,45 @@ This is the scrub preview for Dolby Vision without a displayable base layer (Pro
 - The read is withheld wherever the I-frame rendition would be: a plan whose boundaries are not keyframes; a sequential, serial or held-connection origin; a disc; a source that cannot be reopened by URL.
 - It waits out a seek or producer restart, and skips a request a newer one has superseded.
 - Those cases answer nil.
+
+### The frame on screen
+
+`captureDisplayedFrame()` returns the frame the screen shows, at source resolution, for a screenshot button (mpv's `screenshot-raw`). It returns a `CapturedFrame`, or nil.
+
+```swift
+engine.pause()
+if let frame = await engine.captureDisplayedFrame() {
+    save(frame.image)                 // sRGB, 8 bits per channel, source size
+}
+```
+
+**Pause first.** Paused, both paths read back the exact frame on screen. The copy and the draw into the image run off the main actor. Playing, the native path still reads the frame current at the read, and the software path decodes the frame at the playhead again, because its renderer reads back only at rate 0.
+
+`CapturedFrame` carries three things:
+
+- `image`: a `CGImage` in sRGB, 8 bits per channel. An HDR frame is tone-mapped by CoreGraphics. A source with non-square pixels is drawn at its display aspect: the width stays the coded width, the height follows the pixel aspect.
+- `pixelBuffer`: the decoded frame itself, in its own pixel format and colour space, with its colour attachments. Use it to keep HDR or to encode the frame yourself. It is read-only, and nil on the `.decoded` route.
+- `route`, a `FrameCaptureRoute`: `.displayed` when the frame was read back from the screen, `.decoded` when it was decoded again at the playhead.
+
+**How each path reads the frame:**
+
+| Session | Route |
+| --- | --- |
+| Native, not Dolby Vision | An `AVPlayerItemVideoOutput` attached for the read. About 20 ms paused, about 300 ms playing, at most 500 ms. |
+| Native, Dolby Vision | Decoded from the segment the session holds. Attaching an output switches the layer's Dolby Vision processing off, so it is never attached. Profile 5 and AV1 Profile 10.0 need the `DolbyVisionStillReshaping` trait. |
+| Native, external playback (AirPlay) | Decoded from the held segment. The item renders on the receiver. |
+| Software, paused | The renderer's frame, copied out of its pool with the colour of the frames it was fed. While the upscaler runs, its frames are display-sized, so the frame is decoded instead. |
+| Software, playing | Decoded at the playhead by a second reader of the source (`makeFrameExtractor()`). |
+
+A decode route gives up after 10 s. A 4K Dolby Vision Profile 5 frame is reshaped on the CPU and can take several seconds.
+
+**When it returns nil:**
+
+- Nothing is loaded, or a `load()` or `stop()` ran during the read.
+- A live session that needs the decode. Only a read of the screen works live.
+- A software session that needs the decode, on a source that allows no second reader.
+- A native Dolby Vision title in its first second, before its first segment is written whole. Ask again.
+- The decode ran past its 10 s budget.
 
 ### `FrameExtractor`
 
@@ -3124,6 +3171,7 @@ A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on
    - At a faster rate both bars rise with it: at 2x, 3 s filled at 3 times real time.
    - A paused session stays paused. A stall later in playback, and the engine's own recovery from one, are left to AVPlayer.
    - On a fast link AVPlayer rolls by itself before the conditions are met, and nothing changes.
+   - A first segment that arrives in one piece counts as a fill too (AE#1312). AVPlayer asks for the second segment only once it plays, so the buffer jumps to the first segment's depth and stops there. 4 s of media within 0.3 s of the start reads as about 13 times the playing rate.
    - The cost: a source that delivers fast and then collapses within the first seconds stalls where it would have started later.
    - `liveJoinStartsImmediately` is the live counterpart.
 
@@ -3168,7 +3216,7 @@ Neither live startup option (`liveStartupGraceSeconds`, `liveStartupSingleSegmen
 | `audioBridgeMode` | `.surroundCompat` | Bridge encoder for codecs that cannot be stream-copied into fMP4. `.surroundCompat` uses EAC3 for a source with more than two channels, and FLAC for two or fewer (no surround to carry). `.lossless` uses FLAC up to 7.1 throughout and needs a sink that accepts multichannel LPCM. It also changes the language pick: a lossless track wins over a lossy one of the same language (see `preferredAudioLanguages`). A layout FLAC cannot label in fMP4 (7.1(wide) and others) goes out as 24-bit PCM instead ([formats › Layouts FLAC cannot label](formats.md#layouts-flac-cannot-label)). So does a 7.1.4 or 9.1.6 PCM bed under `.lossless`; `.surroundCompat` plays it as stereo ([formats › PCM wider than 7.1](formats.md#pcm-wider-than-71)). |
 | `objectAudioRendering` | `.off` | TrueHD Atmos and DTS:X with heights (#731), in a build with the object-audio traits. See [`objectAudioRendering`](#objectaudiorendering). |
 | `rendersDTSXObjectAudio` | true | `false` keeps DTS:X on the channel bridge while `objectAudioRendering` still renders TrueHD Atmos (#1060). See [`objectAudioRendering`](#objectaudiorendering). |
-| `audioBitstreamPassthroughCodecs` | `[]` | tvOS, experimental: the codecs (`BitstreamCodec`) that go to an HDMI receiver undecoded, as IEC 61937 bursts. `.ac3`, `.eac3`, `.dts` (the core of any DTS track), `.dtsHD` (DTS-HD MA / DTS:X whole, type IV) and `.trueHD` (MAT, eight channels at 192 kHz). `BitstreamCodec.compressed` and `.lossless` are the two usual groups. A DTS-HD track goes whole with `.dtsHD`, as its core with only `.dts`. Takes the FFmpeg host, also under a picture. VOD at speed 1 only: live, another speed, audio shaping and a route that is not HDMI decode, and a change mid-session rebuilds at the playhead. The renderer stays at full volume on this route. Needs Continuous Audio Connection off; with it on the engine decodes as before. The bursts go out through Remote IO, with the renderer as the clock. TrueHD decodes where tvOS grants fewer than eight channels. See [formats › Bitstream passthrough](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental). |
+| `audioBitstreamPassthroughCodecs` | `[]` | tvOS, experimental: the codecs (`BitstreamCodec`) that go to an HDMI receiver undecoded, as IEC 61937 bursts. `.ac3`, `.eac3`, `.dts` (the core of any DTS track), `.dtsHD` (DTS-HD MA / DTS:X whole, type IV) and `.trueHD` (MAT, eight channels at 192 kHz). `BitstreamCodec.compressed` and `.lossless` are the two usual groups. A DTS-HD track goes whole with `.dtsHD`, as its core with only `.dts`. With both it goes as its core where the session refuses 192 kHz, and with `.dtsHD` alone it decodes there. Takes the FFmpeg host, also under a picture. VOD at speed 1 only: live, another speed, audio shaping and a route that is not HDMI decode, and a change mid-session rebuilds at the playhead. The renderer stays at full volume on this route. Needs Continuous Audio Connection off; with it on the engine decodes as before. The bursts go out through Remote IO, with the renderer as the clock. TrueHD decodes where tvOS grants fewer than eight channels. A host must not change the audio session's category, mode or preferred sample rate while a bitstream title plays. The engine notices a changed sample rate or mode, logs it and rebuilds, then decodes. See [formats › Bitstream passthrough](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental). |
 | `audioBitstreamDTSHDHighBitRate` | false | tvOS, experimental: DTS-HD under `.dtsHD` goes over eight channels at 192 kHz (HDMI high bit rate) through Remote IO, instead of stereo. Carries the DTS:X peaks that stereo sends as their core. Some receivers play it as noise (two Denons did), so leave it to the user. Falls back to stereo where tvOS grants fewer than eight channels. See [formats › Bitstream passthrough](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental). |
 | `audioBitstreamPassthrough`, `audioBitstreamPassthroughLossless` | false | Deprecated shorthands for `audioBitstreamPassthroughCodecs`. The first adds `BitstreamCodec.compressed` (false empties the set), the second adds `BitstreamCodec.lossless` (false takes it out), and as before only counts while passthrough is on. |
 | `confirmAtmos` | false | Confirms JOC per track in the background, and republishes `audioTracks` as tracks are confirmed. Never on the start path; skipped for live and forward-only readers. On a disc it checks the selected title, and a title switch checks the new title's tracks again. |
@@ -3234,6 +3282,7 @@ Neither live startup option (`liveStartupGraceSeconds`, `liveStartupSingleSegmen
 | `upscalesFullHDVideo` | false | Opt in to upscaling SDR 1080p video to the display with Lanczos-3. See [`upscalesFullHDVideo`](#upscalesfullhdvideo). |
 | `ewaLanczos` | nil | An `EWALanczosSettings`: run a Lanczos plan whose ratio repeats (1080p and 720p to 4K) as libplacebo's EWA Lanczos (one radial pass) instead of the separable Lanczos-3. nil keeps the separable one. See [`ewaLanczos`](#ewalanczos). |
 | `upscaleScaler` | `.automatic` | The scaler that upscale stage runs. `.lineArt` is a 2x line-art network for animation that also takes 1080p and 10-bit SDR (AE#1039). See [`upscaleScaler`](#upscalescaler). |
+| `lineArt` | mode A, small | A `LineArtSettings`: which Anime4K mode and network size `.lineArt` runs (AE#1317). See [`lineArt`](#lineart). |
 | `videoProcessing` | nil | A `VideoProcessingOptions`: tone map HDR10 titles brighter than the display to its peak (#957). nil is off. See [`videoProcessing`](#videoprocessing). |
 | `deinterlaceMode` | `.auto` | A `DeinterlaceMode` for the software path: the Metal / VideoToolbox graph with a CPU bwdif fallback, or `.software` to force the CPU path. |
 | `deinterlaceFieldRate` | `.field` | A `DeinterlaceFieldRate`: the hardware deinterlacer emits one frame per field (25i to 50p) or one per frame. The software fallback always runs at frame rate: doubling a CPU bwdif is the wrong trade, and a fallback should not jump to a higher cost. |
@@ -3366,7 +3415,17 @@ Readers of an HTTP(S) VOD source reuse bytes the session still holds. Concurrent
 
 **Lifetime.** Created at load, kept across scrub restarts, reopens and reloads, and dropped by `stop()` and the next `load()`. A background teardown empties it, so a suspended app holds no source bytes. An item staged with [`preloadNext`](#handing-over-the-next-audio-track) is another source, so it opens without the store, and the crossing into it replaces the store with an empty one. When a response reports a different length, `ETag` (strong) or `Last-Modified` than the first one, the store empties and stays off for the session, and the log says `[SourceByteStore] validators changed`.
 
-**One-request origins.** With [`heldSourceConnection`](#heldsourceconnection) or [`sequentialOrigin`](#sequentialorigin) (declared, or found by the reader) the playback reader's one request writes everything it brings into the store, and the side readers read only from it: they send no request of their own. A side reader reads what the store holds, waits for bytes the playback reader has not reached yet (it is woken by the playback reader's writes, never by a timer), and gives up on bytes the playback reader has passed and the store no longer holds: it reads end of file there until a seek moves it. A side reader whose open finds neither the source's length nor its head in the store does not open. A sequential origin's GET is kept only when its answer states the length (`Content-Length`). Once the session ends, a reader that outlives it (an extractor `makeFrameExtractor()` returned and the host kept) reads the origin again. A session that ends in an error keeps the ban until `stop()` or the next load, because its readers may still be mounted and would otherwise all ask the origin at once. Without `sharesSourceBytes` these sessions are unchanged.
+**One-request origins.** With [`heldSourceConnection`](#heldsourceconnection) or [`sequentialOrigin`](#sequentialorigin) (declared, or found by the reader) the playback reader's one request writes everything it brings into the store, and the side readers read only from it: they send no request of their own. Without `sharesSourceBytes` these sessions are unchanged.
+
+What a side reader does there:
+
+- It reads what the store holds, and waits for bytes the playback reader has not reached yet. The playback reader's writes wake it, never a timer.
+- While its demuxer is still opening, it waits only for bytes up to 32 MiB ahead of the playback reader. A container's open reads its trailing elements (Matroska keeps Tags and Cues near the end), and on a sequential origin the playback reader gets there only after the whole file. Such a read ends at once with end of file, as on a truncated file, and the open goes on without them. The same holds while a subtitle reader prewarms its index right after the open. On a sequential origin that side reader then seeks by byte estimate instead of the Matroska index.
+- When no playback reader is at or before its position (it has passed, or a restart has not registered the new one yet), it waits 2 seconds before it gives up.
+- Giving up after the open is an I/O error, not end of file, until a seek moves the reader. So a subtitle reader restarts later instead of taking the track for finished. During the open it is end of file.
+- A side reader whose open finds neither the source's length nor its head in the store does not open.
+
+A sequential origin's GET is kept only when its answer states the length (`Content-Length`). Once the session ends, a reader that outlives it (an extractor `makeFrameExtractor()` returned and the host kept) reads the origin again. A session that ends in an error keeps the ban until `stop()` or the next load, because its readers may still be mounted and would otherwise all ask the origin at once.
 
 **Ignored** for live sources, custom readers and `nativeRemoteHLS`. **Names the session**: a reload that changes it is refused.
 
@@ -3923,16 +3982,16 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 | `.lineArt` | A 2x line-art network, then a bilinear resample to the display box where 2x does not land on it | SDR, 8 or 10-bit 4:2:0, up to 1920x1080 |
 | `.lanczos` | Lanczos-3 straight to the display box, on the Y'CbCr planes (see [`upscalesFullHDVideo`](#upscalesfullhdvideo)) | SDR, 8 or 10-bit 4:2:0, up to 1920x1080 |
 
-**What `.lineArt` is.** [Anime4K](https://github.com/bloc97/Anime4K)'s "mode A" in its small size (MIT licence), as native Metal compute kernels in half precision. The kernels are `LineArtShaderSource`, generated from the original GLSL by `Scripts/generate-line-art-shader.py` with the weights unchanged. The passes are Clamp_Highlights, Restore CNN (S), then Upscale CNN x2 (S).
+**What `.lineArt` is.** [Anime4K](https://github.com/bloc97/Anime4K) (MIT licence) as native Metal compute kernels in half precision. `LoadOptions.lineArt` picks the mode and the network size; the default is "mode A" in the small size: Clamp_Highlights, Restore CNN (S), then Upscale CNN x2 (S). See [`lineArt`](#lineart) for the others.
 
 - The restore pass cleans up compression traces and blur and darkens the lines before the upscale. The clamp keeps the result from overshooting at bright edges.
 - It is made for drawn content and suits nothing else, so a host sets it per title (from the genre, or a per-show switch).
 
-**What it costs.** About 15.6 ms of GPU time per frame for 1080p to 2160p on an A15 (Apple TV 4K, 3rd generation) with the GPU at full clock, 8.6 ms without the restore pass.
+**What it costs.** For the default, about 15.6 ms of GPU time per frame for 1080p to 2160p on an A15 (Apple TV 4K, 3rd generation) with the GPU at full clock, 8.6 ms without the restore pass. The other rungs are in [`lineArt`](#lineart).
 
 - In playback the GPU lowers its clock to match the load, so the stage's timing lines read about 32 ms at 24 fps (20 ms without restore). That is the clock, not a limit.
 - At exactly 2x, the network's last step writes the output planes directly, with no 2x RGB texture in between.
-- It needs no Neural Engine, so the stage builds in well under a second.
+- It needs no Neural Engine. The small networks build in well under a second. The rungs below the one that runs compile on the build queue after the first frames, so a step down does not compile on the decoder's thread.
 - Like `.automatic`, it moves the title onto the software path, with that path's costs.
 
 **How it behaves.** The same as the automatic stage, except:
@@ -3941,14 +4000,74 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 - It is not taken for a source that is neither 8 nor 10-bit 4:2:0 (`[Upscale] not taken (source is not 8 or 10-bit 4:2:0)`) or larger than 1920x1080 (`source is larger than 1920x1080`).
 - Output frames keep the decoder's pixel format: 10-bit stays 10-bit.
 - **Falling back.**
-  - The first sustained overrun drops the restore pass and the clamp. This is logged as `[Upscale] degraded: line art over budget ..., dropping the restore pass` and republished with `degraded` true and `scaler` still `.lineArt`. A later stage this overrun covers starts without them.
-  - A second overrun is remembered for the process (`LineArtCostMemory`) once it has happened in two stages: one stage's overrun can be the device (a GPU still clocked down, other GPU work), so the next stage tries again, and a stage that overruns there too is remembered. Then an 8-bit source below 1080p falls back to the automatic route for the rest of the session: VideoToolbox super resolution, then Lanczos-3. The new stage builds off the decode thread while frames pass through, and `$activeUpscale` is republished with `degraded` true and `scaler` `.automatic`.
+  - A sustained overrun steps down one rung of the ladder ([`lineArt`](#lineart)): a size smaller in the same mode, then, from the small size, the bare upscale without the restore pass and the clamp. This is logged as `[Upscale] degraded: line art <rung> over budget (...), stepping down to <rung>` and republished with `degraded` true, `scaler` still `.lineArt`, and `lineArt` naming the rung that runs now. A later host of the same session (an audio switch, a rebind) starts on that rung.
+  - Each overrun is remembered for the process (`LineArtCostMemory`) once it has happened in two stages: one stage's overrun can be the device (a GPU still clocked down, other GPU work), so the next stage tries again, and a stage that overruns there too is remembered. A remembered overrun covers every rung at least as heavy, so a later stage starts on the first rung below it, logged as `[Upscale] line art <rung> overran on this device earlier (...), starting on <rung>`.
+  - When the bottom rung overruns as well, an 8-bit source below 1080p falls back to the automatic route for the rest of the session: VideoToolbox super resolution, then Lanczos-3. The new stage builds off the decode thread while frames pass through, and `$activeUpscale` is republished with `degraded` true and `scaler` `.automatic`.
   - A 1080p source, a 10-bit one, and one the device offers no VideoToolbox pass for fall back to `.lanczos` instead, which costs about a third of line art. A Lanczos stage that overruns as well switches off.
-  - A later load that the remembered overrun covers (at least as large, at least as fast) starts on that fallback directly, logged as `[Upscale] line art overran on this device earlier, ...`.
+  - A later load whose every rung a remembered overrun covers (at least as large, at least as fast) starts on that fallback directly, logged as `[Upscale] line art overran on this device earlier, ...`.
 - **Turning it on again forgets.** A session correction that turns upscaling on (neither `upscalesLowResolutionVideo` nor `upscalesFullHDVideo` was on, and one of them is now, as when a viewer switches the stage back on) clears every remembered overrun and disabled plan, so the stage is tried as asked again. A plan that fails for real fails again within a few frames and is remembered anew. Logged as `[Upscale] turned on again: remembered overruns forgotten, ...`.
-- `UpscaleStatus.scaler` is `.lineArt`, and `mlScale` is nil.
+- `UpscaleStatus.scaler` is `.lineArt`, `lineArt` names the rung that runs, and `mlScale` is nil.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source. On a custom `IOReader` source, switching it while `upscalesLowResolutionVideo` stays on is refused with `SessionReloadRefusal.upscaleRouteNeedsFreshLoad`, because the in-place rebuild keeps the session's plan.
+
+#### `lineArt`
+
+Which Anime4K mode and network size `upscaleScaler` `.lineArt` runs (AE#1317), as a `LineArtSettings`. The default, `LineArtSettings(mode: .restore, size: .small)`, is what `.lineArt` ran before the option existed. Ignored for any other scaler.
+
+```swift
+var options = LoadOptions()
+options.upscalesLowResolutionVideo = true
+options.upscaleScaler = .lineArt
+options.lineArt = LineArtSettings(mode: .restoreSoft, size: .medium)
+```
+
+There is no way to load custom GLSL. The networks are generated from Anime4K's GLSL at build time (`Scripts/generate-line-art-shader.py`, weights unchanged) and compiled into the engine.
+
+**Modes.** Anime4K's own advice is that the correct mode is the one that looks best. What each one is made for, after its documentation:
+
+| `Mode` | Networks | Made for |
+| --- | --- | --- |
+| `.restore` (default) | Clamp_Highlights, Restore CNN, Upscale CNN x2 (Anime4K mode A) | Most 1080p anime, older 720p and SD anime: blur, resampling artifacts, compression smear. Reconstructs lines and darkens them. Can smooth grain and painted texture away. |
+| `.restoreSoft` | Clamp_Highlights, Restore CNN Soft, Upscale CNN x2 (mode B) | Most 720p anime, 1080p downscaled to 720p: little blur, some ringing. Gentler than `.restore`. |
+| `.denoise` | Clamp_Highlights, Upscale Denoise CNN x2 (mode C) | Clean sources with no degradation. Reduces noise; can amplify ringing that is already there. |
+| `.upscaleOnly` | Upscale CNN x2 | Keeps grain and texture as they are, only sharper than Lanczos. The bottom rung of every mode with a restore network. |
+
+**Sizes.** `.small`, `.medium` and `.large` are Anime4K's S, M and L networks. VL and UL are left out: VL alone took 96 ms a frame for 1080p on an A15, past any frame budget. The cost follows the networks' multiply-adds per source pixel, relative to the small upscale alone:
+
+| `Size` | `.restore`, `.restoreSoft` | `.denoise`, `.upscaleOnly` |
+| --- | --- | --- |
+| `.small` | 1.9x | 1x |
+| `.medium` | 4.2x | 2.1x |
+| `.large` | 8.6x | 4.4x |
+
+Measured, 1080p to 2160p, GPU time per frame with the GPU at full clock:
+
+| Rung | A15 (Apple TV 4K, 3rd generation) | M1 (8-core GPU) |
+| --- | --- | --- |
+| upscale only, small | 8.6 ms | 5.0 ms |
+| restore, small (default) | 15.6 ms | 10.1 ms |
+| upscale only, medium | 20.6 ms\* | 10.7 ms |
+| restore, medium | 39.2 ms\* | 21.9 ms |
+| upscale only, large | 30.5 ms\* | 18.5 ms |
+| restore, large | not measured | 36.1 ms |
+
+The M1 column is `aetherctl bench` (release build, 2026-12-21). On the A15 the small rungs are the engine's own; the starred ones come from an earlier test app that still went through a 2x RGB texture, which costs the small upscale 11.6 ms instead of 8.6, so they read high. A 720p source costs about half: mode A large takes 18.1 ms on the M1.
+
+The frame budget is 90% of the frame interval: 37.5 ms at 24 fps, 15 ms at 60 fps. On an Apple TV only the small rungs fit in playback, where the GPU's clock runs lower than in these numbers. A base M1 runs the medium rungs at film rates; mode A large sits at the edge of the 24 fps budget for 1080p. A host that wants more on a stronger device asks for it there, and the ladder catches a device that cannot keep up.
+
+**The ladder.** A rung that overruns the frame budget gives way to the next one down:
+
+1. One size smaller in the same mode, so the look stays (`.large` to `.medium` to `.small`).
+2. From `.small`, the bare upscale (`.upscaleOnly`, small), for a mode with a restore network. `.denoise` small costs what the bare upscale does, so it has no step here.
+3. Then the stage leaves line art: the automatic route or Lanczos, as described under [`upscaleScaler`](#upscalescaler).
+
+`UpscaleStatus.lineArt` names the rung that runs; with `degraded` true it is below the one asked for.
+
+**GPU memory.** Each network's intermediate results are textures at the source size, 16.6 MB each for 1080p. A texture no later pass reads is reused, and the upscale network takes over the restore network's, so mode A large at 1080p holds about 130 MB of them and the small default about 85 MB. A step down frees the old rung before it builds the next.
+
+**Compiling.** A stage compiles its own rung when it is built, off the decoder's thread. The rungs below compile right after, on a queue of their own, so a step down does not stall frames for a compile.
+
+**Correcting it.** A tuning field like `upscaleScaler`. On a custom `IOReader` source, changing it while line art runs is refused with `SessionReloadRefusal.upscaleRouteNeedsFreshLoad`.
 
 #### `videoProcessing`
 
@@ -4037,8 +4156,9 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `AudioShaping` | `maxChannels` (nil or 1...8, never upmixes), `dialogueGainDB` (0...`maxDialogueGainDB`, 12), `compressor`, `loudnessTargetLUFS` (nil or within `loudnessTargetRange`, -36...-12; raises by at most `maxLoudnessGainDB`, 18 dB), `lfeMixDB` (nil or within `lfeMixRange`, -20...+10; the LFE level in a fold that drops it), `clamped`, `isActive`, `summary` (the wording the engine's log uses). |
 | `AudioShaping.Compressor` | `thresholdDB` (clamped to -60...0 dBFS), `ratio` (1...20), `makeupGainDB` (0...24 dB), `attackMilliseconds` (0.1...200), `releaseMilliseconds` (10...2000), `kneeDB` (0...18); a non-finite value reads back as a neutral default. `clamped`, and the `night` preset (-30 dB, 4:1, +10 dB makeup, 5 ms attack, 250 ms release, 6 dB knee). |
 | `AudioShapingState` | `.off`, `.applied`, `.unavailable`; see `$audioShapingState`. |
-| `UpscaleStatus` | `sourceSize` (the decoded size the stage receives), `mlScale` (the VideoToolbox super-resolution factor; nil when no VideoToolbox pass runs: line art or Lanczos), `targetSize` (the delivered size: the source's display aspect fitted into the display), `disabledReason` (set when the stage switched itself off mid-session), `degraded` (see note 3), `scaler` (the `UpscaleScaler` the stage runs), `ewaLanczos` (the `EWALanczosSettings` a `.lanczos` stage runs, nil for the separable Lanczos-3), `window` (the visible part of the picture, normalized, while a fill zoom has the stage scale only that; nil for the whole frame). See `$activeUpscale`. |
+| `UpscaleStatus` | `sourceSize` (the decoded size the stage receives), `mlScale` (the VideoToolbox super-resolution factor; nil when no VideoToolbox pass runs: line art or Lanczos), `targetSize` (the delivered size: the source's display aspect fitted into the display), `disabledReason` (set when the stage switched itself off mid-session), `degraded` (see note 3), `scaler` (the `UpscaleScaler` the stage runs), `ewaLanczos` (the `EWALanczosSettings` a `.lanczos` stage runs, nil for the separable Lanczos-3), `lineArt` (the `LineArtSettings` rung a `.lineArt` stage runs, nil for every other scaler), `window` (the visible part of the picture, normalized, while a fill zoom has the stage scale only that; nil for the whole frame). See `$activeUpscale`. |
 | `UpscaleScaler` | `.automatic`, `.lineArt` or `.lanczos`, the scaler `LoadOptions.upscaleScaler` selects (`.lanczos` is also what `upscalesFullHDVideo` runs). See [`upscaleScaler`](#upscalescaler). |
+| `LineArtSettings` | `mode` (a `LineArtSettings.Mode`: `.restore`, `.restoreSoft`, `.denoise`, `.upscaleOnly`; default `.restore`), `size` (a `LineArtSettings.Size`: `.small`, `.medium`, `.large`; default `.small`). `LoadOptions.lineArt`; see [`lineArt`](#lineart). |
 | `EWALanczosSettings` | `filter` (an `EWALanczosSettings.Filter`, default `.ewaLanczos`), `antiringing` (nil for the filter's own value, or 0 to 1), `sigmoid` (default false). `LoadOptions.ewaLanczos`; see [`ewaLanczos`](#ewalanczos). |
 | `EWALanczosSettings.Filter` | `.ewaLanczos`, `.ewaLanczosSharp`, `.ewaLanczos4Sharpest`, libplacebo's three EWA Lanczos presets; `libplaceboName` gives `ewa_lanczos`, `ewa_lanczossharp`, `ewa_lanczos4sharpest`. |
 | `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
@@ -4065,7 +4185,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
    - Playlists under 10 s and repeated-clip decoys are not titles, so they are not in `discTitles` either.
    - `discPlaylistInventory` names each of them with the reason, and also the playlists that could not be read or parsed, so every `.mpls` is a title or an entry there (AE#1255). With `isComplete` false the scan stopped early and the rest are `.notScanned` (at most 4,000). A host should not treat a missing title as gone then. A folder read for its `preferredPlaylist` is never complete; `discPlaylist` reads every playlist and is.
 2. **`ChapterInfo`.** `discChapters` are relative to the title and reached through `selectChapter(id:)`. `mediaChapters` are on the 0-based `currentTime` / `seek(to:)` axis (the container start already subtracted): a host passes `startSeconds` straight to `seek(to:)`, and `selectChapter` does nothing for them.
-3. **`UpscaleStatus.degraded`** is true when the stage runs below its top step. A sustained overrun, a remembered one or a failing VideoToolbox pass left Lanczos alone at the same `targetSize` (`scaler` `.lanczos`, `mlScale` nil), a line-art overrun dropped the restore pass or fell back to the automatic scaler or Lanczos, or EWA fell back to the separable Lanczos-3. It stays true when the stage later switches itself off. A dropped VideoToolbox pass is per size: after a size change whose pass no earlier overrun covers, the stage runs it again and `degraded` reads false.
+3. **`UpscaleStatus.degraded`** is true when the stage runs below its top step. A sustained overrun, a remembered one or a failing VideoToolbox pass left Lanczos alone at the same `targetSize` (`scaler` `.lanczos`, `mlScale` nil), a line-art overrun stepped down a rung (`lineArt` names it) or fell back to the automatic scaler or Lanczos, a remembered line-art overrun started the stage below the rung asked for, or EWA fell back to the separable Lanczos-3. It stays true when the stage later switches itself off. A dropped VideoToolbox pass is per size: after a size change whose pass no earlier overrun covers, the stage runs it again and `degraded` reads false.
 
 **`SourceProbe` HDR flags.**
 

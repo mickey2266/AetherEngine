@@ -10,7 +10,33 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
+  cutoff could shrink to 256 KB on a slow link and never grew past 8 MB, so a fast link with a slow first byte
+  reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
+  request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
+  [Architecture › Source connections](docs/architecture-native.md#source-connections).
+
+## [7.85.0] - 2026-12-21
+
 ### Added
+
+- **Line art in every Anime4K mode and three sizes (AE#1317, asked for by LinkPass888).** `LoadOptions.lineArt` picks mode A
+  (restore, the default), mode B (soft restore), mode C (denoise) or the bare upscale, each with the S, M or L networks.
+  Custom GLSL is not loaded. A rung that overruns the frame budget steps one size down in its mode, then to the bare
+  upscale, before the stage leaves line art, and `UpscaleStatus.lineArt` says which rung runs. `aetherctl play
+  --line-art-preset` and five new `bench` cases cover it.
+
+- **A screenshot of the frame on screen (AE#1318, asked for by LinkPass888).** `captureDisplayedFrame()` returns it
+  at source resolution as an sRGB `CGImage`, plus the decoded `CVPixelBuffer` where it was read back. Paused, both
+  paths read the exact frame. Playing, the software path decodes the frame at the playhead again. Dolby Vision on the
+  native path is always decoded from the held segment, since an attached video output switches its processing off.
+
+- **A test switch for how long DTS-HD falls back to its core (tvOS, AE#1302).** `AETHER_BITSTREAM_DTSHD_FALLBACK_S`
+  holds the core alone for that many seconds after a frame too large for the stereo transport, instead of only that
+  frame. DTS:X tracks overflowed on 16 to 57 % of their frames and a Denon dropped out on the switches. The default
+  stays 0.
 
 - **DTS-HD over eight channels is a load option (tvOS, experimental, AE#1302).** `LoadOptions.audioBitstreamDTSHDHighBitRate`
   replaces the test switch `AETHER_BITSTREAM_DTSHD_HBR`, which still works for receiver tests. A Samsung HW-Q990F
@@ -55,6 +81,14 @@ the public-API contract.
   [docs/api.md](docs/api.md#sharessourcebytes).
 
 ### Changed
+
+- **DTS-HD falls back to its DTS core before it decodes (tvOS, AE#1302).** When the session does not take
+  192 kHz (a TV that copies a soundbar's 48 kHz limit), a DTS-HD track used to decode. It now goes as its DTS core
+  at the source rate when the host lets the core through, and decodes only when that is refused too.
+- **The engine notices a host that changes the audio session under the bursts (tvOS, AE#1302).** Remote IO
+  checks the session's sample rate and mode twice a second. A change logs who to look at and takes the Remote IO
+  failure path: one rebuild, then decoding. A host's Now Playing code that reset both on every seek played white
+  noise on a Denon for days before anyone could see why.
 
 - **Bitstream passthrough starts about 5 s sooner, and Remote IO idles on zeros (tvOS, AE#1302).** Through Remote IO
   the MAT detour (4 s) and its 2 s settle are gone for stereo, a 0.5 s settle stays for the sample rate (eight
@@ -150,18 +184,52 @@ the public-API contract.
 
 ### Fixed
 
-- **7.1 on the software host played its side and rear surrounds swapped.** `AudioDecoder` writes FFmpeg's 7.1
-  order (FL FR FC LFE BL BR SL SR) and stamped it `MPEG_7_1_C` (L R C LFE Ls Rs Rls Rrs), naming the back pair
-  Ls/Rs. CoreAudio plays Ls/Rs from the side speakers and Rls/Rrs from the rears, so each pair came from the
-  other's speakers. A stereo downmix places both pairs alike, which is why the #401 test passed it. The stamp is
-  now `WAVE_7_1` (L R C LFE Rls Rrs Ls Rs), FFmpeg's order exactly. Measured on an Apple TV 4K into a Samsung
-  HW-Q990F with Dolby's TrueHD 7.1 Channel Check on the software path: the same channels re-encoded to FLAC in
-  each order played right only with the back pair in Rls/Rrs.
-- **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
-  cutoff could shrink to 256 KB on a slow link and never grew past 8 MB, so a fast link with a slow first byte
-  reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
-  request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
-  [Architecture › Source connections](docs/architecture-native.md#source-connections).
+- **An SDR film on the software route is no longer drawn darker than on the native route (fixed by
+  zw8rdzmzv6-ctrl in PR #1314).** The frames libavcodec
+  decodes went to the display layer with their colour tags but no colour space, which VideoToolbox's own frames
+  carry. macOS draws a BT.709 frame without one with a darker curve: on macOS 27.2.1 a grey of 48.9 (of 255) showed
+  as 37.9, where AVPlayer shows 56.0. The decoder now attaches `ColorAttachments.colorSpace(for:)` of the frame's
+  tags, so both routes draw the same picture. SDR BT.2020 changes the same way. So do interlaced HD streams that have no
+  colour tags or name only a matrix, and any interlaced BT.709 stream on the CPU deinterlacer. HDR and Dolby Vision
+  look as before.
+
+- **An interlaced stream with BT.470 colour tags (old PAL and NTSC) is no longer too dark, and no longer freezes (PR #1314).**
+  For these tags the GPU deinterlacer writes a gamma level on its frames, and a colour space made from it. A grey of
+  48.9 showed as 25.1 for PAL and 44.9 for NTSC, where the same stream in progressive form shows 56.0. When the
+  stream started progressive, the renderer lost every interlaced frame and the picture stopped. The decoder now
+  replaces that space with the one of the frame's tags and removes the gamma level.
+
+- **A seek on the AVPlayer after the end brings the session back (AE#1353, reported by bulai0408).** AVKit's
+  scrubber, the native PiP window or a host holding `currentAVPlayer` could move an ended item back, and the state
+  stayed `.ended`, also while the item played again. Once the item stands more than 2 s from where it ended, the
+  state follows the transport again.
+
+- **An item that dies right after an audio switch revives where the switch was (AE#1338, found by
+  JordanDelorme).** The new item failed before its first frame, read position 0, and every revive reloaded it
+  from the start, so the title came back far from where the viewer was. It now revives at the position the
+  session was rebuilt for.
+
+- **An audio switch decides bitstream passthrough again (tvOS, AE#1338, found by JordanDelorme).** A title that
+  started on a decoded track played native, and every later switch stayed there: a DTS-HD track the host allows
+  as bitstream decoded too. The switch now moves to the software host for a track the host lets through, unless
+  the picture needs the native route.
+
+- **7.1 on the software host plays its side and back pairs from the right speakers (AE#1313, found by
+  jwinhd-tech, fixed by Dev-ManishTomar in PR #1309).** The format description named FFmpeg's 7.1 order with
+  `MPEG_7_1_C`, which calls the back pair the surrounds and the side pair the rear surrounds. A 7.1 track on the
+  Dolby Vision FEL route, a DVD or a software codec played its sides from the back speakers and its backs from
+  the sides. The tag is now `WAVE_7_1` (L R C LFE Rls Rrs Ls Rs), the order FFmpeg writes. Follow-up to #401.
+
+- **`vodStartsPromptly` ends AVPlayer's hold when the first segment arrives in one piece (AE#1312, found by
+  secunit404).** AVPlayer asks for the second segment only once it plays, so the buffer never grew after the first one
+  and the fill rate was never read. A start on a 50 Hz panel held its first frame for 2.2 to 2.5 s with 60 s of
+  segments already produced. The rate now counts from the start or the seek until later growth can be read.
+
+- **A Remote IO failure rebuilds instead of leaving the bursts on the renderer (tvOS, AE#1302).** When Remote IO
+  did not start or went away (an interruption, a media services reset), the renderer kept playing the bursts, the
+  path that played noise on receivers. The session now rebuilds at the playhead with a fresh Remote IO, and a
+  source that fails twice decodes.
+
 - **No white noise at the start, after a pause or after a seek with stereo bitstream passthrough (tvOS, AE#1302).**
   Stereo bursts (AC-3, E-AC-3, DTS, DTS-HD type IV) now go out through Remote IO like the eight-channel ones, the
   renderer only keeps the clock, and a run starts behind zeros instead of pause bursts. Through the renderer a Sonos
