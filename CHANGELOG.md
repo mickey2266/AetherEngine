@@ -20,7 +20,8 @@ the public-API contract.
 
 - **The engine no longer sets Remote IO's undocumented media clock property unless asked (tvOS, experimental,
   AE#1302).** App Store Review Guideline 2.5.1 allows public APIs only. `LoadOptions.audioBitstreamMediaClock` brings
-  it back. A Samsung HW-Q990F needed it for its first lock after a restart.
+  it back. A host that sends bitstreams needs it: without it, a Samsung HW-Q990F and a Denon AVR-X1700H played every
+  format tested as noise, DD+ in stereo included.
   `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
 
 ### Fixed
@@ -30,6 +31,10 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+
+- **Play/Pause on the Siri Remote resumes a paused bitstream title (tvOS, experimental).** The first press paused and
+  every press after it did nothing, only Select resumed. The bitstream output keeps running through a pause, so tvOS
+  sends the button as a pause command, the same as in AE#1284. The engine now treats it as play there too.
 
 - **Segments reused after a stop report their frame times (AE#1319, reported by @samimt55).** With
   `LoadOptions.retainsSessionCacheAfterStop`, the next load of the same source plays the kept segments, and its
@@ -43,6 +48,11 @@ the public-API contract.
   next seek (0.125 s in the report, 0.167 s on our test clip). In MP4 and other containers besides Matroska, the
   same Resume also missed the distance between a keyframe's decode and presentation time, open GOP or not, and
   ran about two frames or more behind the picture.
+
+- **A seek out of the buffer no longer leaves the clock behind the picture on open-GOP MP4.** Outside Matroska the
+  playlist starts a segment at its keyframe's decode time, and AVPlayer puts the keyframe there when a seek makes it
+  rebuild its timeline. In an open GOP that keyframe is shown later than the one the session started on, so
+  `sourceTime` and `presentationAxisMap` ran 0.167 s behind on our 24 fps test clip until the next seek.
 
 - **Raw live MPEG-TS that arrives in bursts no longer stalls, on either route.** A panel that sent 10 s of media
   every 10 s was treated as continuous. The software path joined 4 s behind the newest media and moved back there
