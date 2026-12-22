@@ -10,6 +10,19 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **DTS:X can decode while other DTS goes to the receiver (tvOS, experimental, AE#1302).** With
+  `LoadOptions.audioBitstreamDecodesDTSX`, a DTS:X track no longer goes over the stereo transport, where many frames
+  only fit as their core and a Denon AVR-X1700H and a Sony STR-DH790 dropped out at every switch. Off by default.
+
+### Changed
+
+- **The engine no longer sets Remote IO's undocumented media clock property unless asked (tvOS, experimental,
+  AE#1302).** App Store Review Guideline 2.5.1 allows public APIs only. `LoadOptions.audioBitstreamMediaClock` brings
+  it back. A Samsung HW-Q990F needed it for its first lock after a restart.
+  `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
+
 ### Fixed
 
 - **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
@@ -17,6 +30,19 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+
+- **Segments reused after a stop report their frame times (AE#1319, reported by @samimt55).** With
+  `LoadOptions.retainsSessionCacheAfterStop`, the next load of the same source plays the kept segments, and its
+  producer starts after them. Only the producer calls `NativeVideoFrameTimeObserver`, so the whole reused stretch
+  had no frame times. They are now kept with each segment and reported whenever the new session starts a
+  producer, on the new item's axis and under its epoch.
+
+- **A Resume into reused segments no longer shifts the clock on open-GOP video (AE#1319).** Such a segment holds a
+  few B-frames that are shown before its keyframe, and AVPlayer reports it as held from there. The placement check
+  read that as a shift, so `presentationAxisMap` and `sourceTime` ran a few frames ahead of the picture until the
+  next seek (0.125 s in the report, 0.167 s on our test clip). In MP4 and other containers besides Matroska, the
+  same Resume also missed the distance between a keyframe's decode and presentation time, open GOP or not, and
+  ran about two frames or more behind the picture.
 
 - **Raw live MPEG-TS that arrives in bursts no longer stalls, on either route.** A panel that sent 10 s of media
   every 10 s was treated as continuous. The software path joined 4 s behind the newest media and moved back there
