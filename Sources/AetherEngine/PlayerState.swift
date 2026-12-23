@@ -757,6 +757,15 @@ public struct LoadOptions: Sendable, Equatable {
     /// no Lanczos plan runs. A tuning field like `upscalesLowResolutionVideo`.
     public var ewaLanczos: EWALanczosSettings?
 
+    /// tvOS: leave a title that starts on a Dolby Digital Plus track with Atmos (E-AC-3 JOC) on the native
+    /// path instead of upscaling it, where the software path would drop the Atmos. That path, where the
+    /// upscaler runs, keeps it with `objectAudioRendering` on (decoded into a bed with heights, 5.1 at
+    /// 48 kHz, VOD) and mixes it to plain channels otherwise. Applies to every scaler and source size. Not when
+    /// something else already chose the software path, or when `audioShaping` is active, which decodes the
+    /// track anyway. Decided once per load from the track it starts on: switching to an Atmos track later
+    /// keeps the upscaler. No effect on iOS and macOS, whose software path keeps the Atmos. Default false.
+    public var upscaleYieldsToAtmos: Bool = false
+
     /// Opt in to picture processing for HDR10 titles brighter than the display (#957). nil (the default)
     /// is off.
     ///
@@ -984,8 +993,8 @@ public struct LoadOptions: Sendable, Equatable {
     public var declaresDetectedPictureArea: Bool = false
 
     /// The most the `declaresDetectedPictureArea` survey may add to a load, in seconds. A survey that has
-    /// no clear answer by then declares nothing. A Mac took all 24 samples of a local 1080p file in about
-    /// 0.35 s; a slow remote source fits fewer and gives up more often. Default 3.
+    /// no clear answer by then declares nothing. A Mac took all 35 samples of a local 1080p file in 0.4 to
+    /// 0.5 s; a slow remote source fits fewer and gives up more often. Default 3.
     public var pictureAreaDetectionBudgetSeconds: Double = 3
 
     /// Treat the source as a live stream. `seek(to:)` becomes a no-op; `isLive` surface reflects this for host UIs. Set explicitly: auto-detection from `probe.durationSeconds == 0` is too noisy (VOD MKVs with broken duration headers). Default `false`.
@@ -1807,6 +1816,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
         ewaLanczos: EWALanczosSettings? = nil,
+        upscaleYieldsToAtmos: Bool = false,
         lineArt: LineArtSettings = LineArtSettings(),
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
@@ -1909,6 +1919,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.lineArt = lineArt
         self.upscalesFullHDVideo = upscalesFullHDVideo
         self.ewaLanczos = ewaLanczos
+        self.upscaleYieldsToAtmos = upscaleYieldsToAtmos
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
@@ -2879,8 +2890,9 @@ public struct UpscaleStatus: Sendable, Equatable {
     public let lineArt: LineArtSettings?
     /// Set while the picture is zoomed (`AetherEngine.setFillPictureArea`) and the stage scales only the
     /// visible part of it, normalized to the source picture, in one Lanczos-3 pass to the screen pixels it
-    /// covers. `scaler` then reads `.lanczos` and `targetSize` is that part's size on screen, whatever scaler
-    /// runs on the whole frame; both come back when the zoom ends. nil for the whole frame.
+    /// covers. `scaler` then reads `.lanczos` (with `ewaLanczos` nil) and `targetSize` is that part's size on
+    /// screen; both come back when the zoom ends. nil for the whole frame, which line art and the ML pass
+    /// keep under a zoom.
     public let window: CGRect?
 
     init(plan: UpscalePlan, degraded: Bool = false, disabledReason: String? = nil) {
