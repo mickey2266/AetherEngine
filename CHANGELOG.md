@@ -16,6 +16,12 @@ the public-API contract.
   `LoadOptions.audioBitstreamDecodesDTSX`, a DTS:X track no longer goes over the stereo transport, where many frames
   only fit as their core and a Denon AVR-X1700H and a Sony STR-DH790 dropped out at every switch. Off by default.
 
+- **Dolby Vision on the software host, for HEVC 5, 7, 8.1 and 8.4 and AV1 10.0 and 10.4.** A title that plays there,
+  for example because its audio goes to the receiver as a bitstream, showed only its HDR10 or HLG base layer, and
+  Profile 5 and AV1 10.0 were refused. Now every frame carries its Dolby Vision metadata, and the picture matches the
+  native route. That includes televisions without Dolby Vision, where the base layer alone came out brighter.
+  Profile 5 needs HEVC hardware decode and a stream that declares full range. A television with Dolby Vision has not been tested yet.
+
 ### Changed
 
 - **Bitstream output in stereo works without undocumented API (tvOS, experimental, AE#1302).** Bursts need the
@@ -37,6 +43,11 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+
+- **A TrueHD movie decodes after the audio server crashed under eight channels (tvOS, AE#1302).** Asked for eight
+  channels at 192 kHz, tvOS 27.3.1 lost its audio server on an Apple TV with a Denon AVR-X1800H. The engine went on
+  to decode the TrueHD track, but a second before the server was back, so the title ended with an error. The rebuild
+  now waits for the server. Reported by Tchet with a log that showed the order.
 
 - **A decoded title loaded right over a bitstream title gets the old sample rate back (tvOS, experimental).** Without
   a `stop()` in between, the output stayed at the bitstream's rate, up to 192 kHz, and tvOS resampled the sound.
