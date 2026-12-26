@@ -34,6 +34,10 @@ struct LiveLoopbackRecoveryTests {
         #expect(LiveReloadPolicy.stallCatchUpExpired(held: 5.9, playhead: 9.9, targetDuration: 3, backlogResident: false))
         #expect(!LiveReloadPolicy.stallCatchUpExpired(held: 5.9, playhead: 9.9, targetDuration: 3, backlogResident: true))
         #expect(LiveReloadPolicy.stallCatchUpExpired(held: 5.9, playhead: 18.5, targetDuration: 3, backlogResident: true))
+        // An item whose playlist predates the burst ends 0.5 s ahead: the catch-up waits for the reload.
+        #expect(!LiveReloadPolicy.catchUpReachesTarget(playhead: 10.5, edge: 11, target: 19, targetDuration: 3))
+        #expect(LiveReloadPolicy.catchUpReachesTarget(playhead: 10.5, edge: 17, target: 19, targetDuration: 3))
+        #expect(LiveReloadPolicy.catchUpReachesTarget(playhead: 10.5, edge: 28, target: 19, targetDuration: 3))
         #expect(LiveResumeClamp(skippedSeconds: 1, behindLiveSeconds: 0).cause == .pause)
     }
 
@@ -421,6 +425,25 @@ struct LiveLoopbackRecoveryTests {
                 "no second catch-up jump after fresh segments arrive. \(summary)")
     }
 
+    @Test("AE#1304: a bursting source's catch-up target sits behind the HOLD-BACK it is served")
+    func targetUsesBurstHoldBack() async throws {
+        let bytes = try LiveLoopbackFLVFixture.data()
+        // Quiet once its connect backlog landed, so the first serve takes it as bursting.
+        let feed = StagedFeed(bytes: bytes,
+                              initialLimit: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28))
+        let engine = try AetherEngine()
+        defer { feed.close(); engine.stop() }
+        var options = LoadOptions(isLive: true)
+        options.suppressDisplayCriteria = true
+        try await engine.load(source: .custom(feed, formatHint: "flv"), options: options)
+        try await waitFor { engine.nativeVideoSession?.provider?.burstHoldbackSeconds != nil }
+        let served = try #require(engine.nativeVideoSession?.provider?.burstHoldbackSeconds)
+        let resident = try #require(engine.residentLiveRangeSessionSeconds())
+        let target = try #require(engine.liveCatchUpTarget(after: resident.lowerBound))
+        #expect(abs(target - (resident.upperBound - served)) < 0.001,
+                "target=\(target) resident=\(resident) served=\(served)")
+    }
+
     @Test("AE#1304: an outage swap that beat its backlog still catches up once the new item plays")
     func outageSwapBeforeBacklog() async throws {
         let bytes = try LiveLoopbackFLVFixture.data()
@@ -447,7 +470,8 @@ struct LiveLoopbackRecoveryTests {
         // HOLD-BACK, so the swap carries the place it held. The field shape (12:00:20.325).
         feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 12.5))
         try await waitFor { host.itemGeneration != item }
-        #expect(engine.liveCatchUpAfterOutageSwap != nil)
+        // The mark turns into the pending catch-up once the fresh item plays.
+        #expect(engine.liveCatchUpAfterOutageSwap != nil || engine.pendingLiveCatchUp?.cause == .outage)
         // The backlog lands after the swap, and the source runs on.
         feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28))
         let realTime = Self.deliverInRealTime(after: 28, bytes: bytes) { feed.release(upTo: $0) }
@@ -486,7 +510,7 @@ struct LiveLoopbackRecoveryTests {
             engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
                 || (engine.isBuffering && host.renderedTime > 5)
         }
-        let viaOutage = engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
+        let outageSeen = engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
         let held = host.renderedTime
         let seekGenBefore = engine.currentSeekGeneration
         let duration = try #require(engine.liveTargetDurationSeconds)
@@ -496,10 +520,13 @@ struct LiveLoopbackRecoveryTests {
         // On the stall leg the landing waits until the catch-up is decided, as in catchUpDecided.
         try await waitFor {
             host.timeControlStatus == .playing && !host.seekInFlight && host.renderedTime > held + duration
-                && (viaOutage || engine.pendingLiveCatchUp == nil
+                && (outageSeen || host.itemGeneration != item || engine.pendingLiveCatchUp == nil
                     && (engine.currentSeekGeneration != seekGenBefore
                         || host.renderedTime - held > duration * LiveReloadPolicy.stallCatchUpHardLimitTargetDurations))
         }
+        // The outage close runs on the engine's clock, so the swap can still come after the stall was seen:
+        // on a loaded runner the backlog reached the window too late (AE#1325). The path is known here.
+        let viaOutage = outageSeen || host.itemGeneration != item
         let landed = host.avPlayer.currentTime().seconds
         let landedAt = ContinuousClock.now
         let edgeAtLanding = try #require(engine.nativeVideoSession?.residentCeilingOutputSeconds())
@@ -515,7 +542,7 @@ struct LiveLoopbackRecoveryTests {
         let jumps = engine.currentSeekGeneration - seekGenBefore
         let pendingAfter = engine.pendingLiveCatchUp != nil || engine.liveCatchUpAfterOutageSwap != nil
         let summary = Comment(rawValue:
-            "http viaOutage=\(viaOutage) held=\(String(format: "%.2f", held)) "
+            "http viaOutage=\(viaOutage) seenAtStall=\(outageSeen) held=\(String(format: "%.2f", held)) "
             + "edge=\(String(format: "%.2f", edgeAtLanding)) itemEdge=\(String(format: "%.2f", itemEdgeAtLanding)) "
             + "expected=\(String(format: "%.2f", expected)) landed=\(String(format: "%.2f", landed)) "
             + "settled=\(String(format: "%.2f", settled)) jumps=\(jumps) pendingAfter=\(pendingAfter)")
