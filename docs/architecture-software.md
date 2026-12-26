@@ -22,6 +22,7 @@ Contents:
   - [Audio channel layout and timestamps](#audio-channel-layout-and-timestamps)
   - [Live audio look-ahead and edge rebuffer](#live-audio-look-ahead-and-edge-rebuffer)
   - [Software renderer retirement](#software-renderer-retirement)
+  - [Software PiP subtitle compositing](#software-pip-subtitle-compositing)
 - [Optional video stages](#optional-video-stages): upscaling, Dolby Vision FEL
 - [Audio on the software host](#audio-on-the-software-host)
 - [Audio tap](#audio-tap)
@@ -69,7 +70,7 @@ Source URL ──► Demuxer ──┬─► video decoder ──► [UpscalingF
 
 **The demux loop reads every stream the demuxer delivers.** Unlike the native route, this host does not call `discardAllStreamsExcept`, so streams it does not play still come through `av_read_frame` and are dropped there. One kind would hold the whole read: an MPEG-TS data track FFmpeg could only call `bin_data`, whose first packet starts a content check that queues every later packet. The demuxer therefore keeps such tracks at `AVDISCARD_ALL` for the whole MPEG-TS session, including tracks a later PMT version adds. See [formats › Raw live MPEG-TS and the live join](formats.md#raw-live-mpeg-ts-and-the-live-join) (AE#1087).
 
-**Inverse telecine on VOD.** Hard-telecined NTSC MPEG-2 film is sampled before the display criteria are written (`TelecineCadenceProbe`, #853). On film the deinterlace graph becomes `fieldmatch`, the deinterlacer for frames left combed, then `decimate`, and the session runs at 23.976 fps. On the GPU engine the two run after the upload as `fieldmatch_videotoolbox` and `decimate_videotoolbox` (AE#1108), with the CPU filters before the upload as the fallback. See [formats › Inverse telecine](formats.md#inverse-telecine).
+**Inverse telecine on VOD.** Interlaced NTSC-rate MPEG-2, VC-1 and H.264 is sampled for hard-telecined film before the display criteria are written (`TelecineCadenceProbe`, #853, HD and H.264 since AE#1348). A sample that saw interlaced frames also settles the route of declared-interlaced H.264, so `InterlaceProbe` does not run after it. On film the deinterlace graph becomes `fieldmatch`, the deinterlacer for frames left combed, then `decimate`, and the session runs at 23.976 fps. On the GPU engine the two run after the upload as `fieldmatch_videotoolbox` and `decimate_videotoolbox` (AE#1108), with the CPU filters before the upload as the fallback. See [formats › Inverse telecine](formats.md#inverse-telecine).
 
 **Interlace check on VOD.** Interlaced H.264 comes here to be deinterlaced. On seekable VOD (#232) the declared field order is first checked against decoded frames (`InterlaceProbe`). The deinterlace filter engages on `AV_FRAME_FLAG_INTERLACED` alone. So if that flag never appears in a sample, the detour would do nothing, and the stream goes back to the native path.
 
@@ -89,7 +90,7 @@ Every 240 input frames the decoder logs what the deinterlace graph cost its thre
 - `builds` appears only when a graph was built in the window: the first frame, after a seek, at an inverse telecine cadence break. It gives the count and their total time, which also counts into `max` and `held`.
 - `push` is `av_buffersrc_add_frame_flags` (plus the check that the standing graph still fits the frame). It only queues the frame (no `AV_BUFFERSRC_FLAG_PUSH`), so it reads near zero.
 - `pull` is every `av_buffersink_get_frame` after it. The whole graph runs here: the upload, the GPU filters with their waits, and the CPU cadence filters.
-- `transfer` is the `VTPixelTransferSession` copy of each output frame out of FFmpeg's pool, on the GPU engine. It reads near zero under the upscaler, which takes the frame without that copy. The CPU engine shows `convert` instead, the `sws_scale` into a pixel buffer.
+- `transfer` is the `VTPixelTransferSession` copy of each output frame out of FFmpeg's pool, when it runs on this thread. On the GPU engine it normally reads near zero: under the upscaler there is no copy, and without it the copy runs on its own queue and has its own line, `[PoolCopy] timing` ([The pool copy without the upscaler](#the-pool-copy-without-the-upscaler)). It still counts a frame whose range or depth has to be converted, and every frame with `AETHER_POOL_COPY=sync`. The CPU engine shows `convert` instead, the `sws_scale` into a pixel buffer.
 - `max` is the worst single input frame's build, push, pulls and copies.
 - `out` counts every frame the graph returned, including second fields dropped for a missing timestamp on live TS, so the output interval reflects the graph's own rate.
 - `decode` is the time this thread spent in `avcodec_send_packet` and `avcodec_receive_frame`. Under frame threading most decoding happens on libavcodec's worker threads, so this is the wait, not the whole decode.
@@ -100,6 +101,25 @@ Every 240 input frames the decoder logs what the deinterlace graph cost its thre
 Numbers from a Mac: [measurements.md › Deinterlace graph cost](measurements.md#deinterlace-graph-cost-ae1112).
 
 **In the background the graph is built in software (AE#1217).** iOS refuses GPU command buffers from an app in the background (`kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`). The Metal graph built there cost about 300 ms on the decode thread and failed on its first frame, at every producer restart. `DeinterlaceFilter.appInBackground`, set by the engine's lifecycle observers, makes `.auto` build the software graph straight away. A GPU graph that the background stops anyway is dropped without counting toward `maxGraphErrors`, and the next graph built in the foreground tries the GPU again.
+
+### The pool copy without the upscaler
+
+With no GPU stage after the decoder, every VideoToolbox frame (deinterlaced on the GPU, or decoded there) is copied out of FFmpeg's pool before the display layer gets it (#107). **The copy runs on its own queue (`AsyncPoolCopy`), not on the decoder's thread.** `VTPixelTransferSession` is synchronous and its caller mostly waits: 7.2 to 7.4 ms per 1080i input frame on an A15 (AE#1112).
+
+- It runs in a `PipelinedFrameStage`, the one the upscaler uses, so order, back-pressure, seeks and end of stream follow [the same rules](#two-frames-in-flight-on-the-gpu). Up to two frames are undelivered at once.
+- The decoder hands the frame over as it does under the upscaler. A deinterlaced frame comes with a hold, so FFmpeg's pool cannot write the next field into it before it was copied. Without the hold that write lands during the copy: the pixels are wrong, and on an M1 Max the scaler and the GPU also blocked each other for good.
+- A frame that needs a range or depth conversion is still copied on the decoder's thread, and one the CPU converted is not copied at all. Both pass through in order.
+- A frame whose copy fails is dropped, never shown from FFmpeg's pool. After three failures in a row the decoder copies on its own thread again and logs `[PoolCopy] 3 copies failed in a row`.
+- The tone mapper's frames, the still extractor and the transcode stage keep the copy on the decoder's thread.
+- `AETHER_POOL_COPY=sync` puts the copy back on the decoder's thread for a comparison.
+
+`[SWDecoder] VideoToolbox frames are copied off the decoder's thread` says it is in use, once per decoder. Every 240 copied frames it logs the cost:
+
+```
+[PoolCopy] timing: last 240 frames: copy 2.30 ms per frame, max 4.63 ms, off the decoder's thread; hand-over held the decoder's thread 0.03 ms per frame
+```
+
+At field rate a frame here is one field. `hand-over` includes a wait for a free slot, so it grows when the copy cannot keep up. Numbers from a Mac: [measurements.md › Pool copy without the upscaler](measurements.md#pool-copy-without-the-upscaler).
 
 ### VP9 hardware decode
 
@@ -118,7 +138,7 @@ Playback stays on the software presentation route, because AVPlayer's HLS path d
 H.264, and HEVC whose `hvcC` does not open a `HardwareVideoDecoder` session (in-band parameter sets, Annex-B extradata, so every live MPEG-TS), decode in `SoftwareVideoDecoder`. By default that is libavcodec on the CPU. With `LoadOptions.softwarePathHardwareDecode` on, the same decoder attaches a VideoToolbox device (`hw_device_ctx`) and its `get_format` picks `AV_PIX_FMT_VIDEOTOOLBOX`.
 
 - libavcodec still parses the stream, so A53 captions, timestamp repair, SAR and the colour backfill work as on the CPU.
-- A progressive frame is copied GPU-side into the decoder's own pool (`VTPixelTransferSession`), the same copy the hardware deinterlacer's frames take. A buffer from FFmpeg's pool must never reach the display layer: on tvOS the direct video plane wedges on the first one (#107).
+- A progressive frame is copied into a pool of the engine's own (`VTPixelTransferSession`), the same copy the hardware deinterlacer's frames take. A buffer from FFmpeg's pool must never reach the display layer: on tvOS the direct video plane wedges on the first one (#107). Without the upscaler that copy runs off the decoder's thread ([below](#the-pool-copy-without-the-upscaler)).
 - Under the upscaler that copy is skipped (`handsPoolFramesToStage`). The upscaler only reads its input and writes its own pool, so the decoder hands each frame over as decoded, marked for `PoolFrameCopier`. A frame the upscaler passes through (the stage still building, a format it does not take, a failure, the stage switched off) is copied on its way to the renderer instead, and dropped if that copy fails. Only a frame already in the decoder's own format is handed over. The `[SWDecoder] VideoToolbox frames go to the stage without the pool copy` line says it is in use, once per decoder. Skipping it saved 1.1 ms per 720p frame and 1.6 to 1.7 ms per 1080p frame on an M1 Max ([measurements.md](measurements.md#pool-copy-under-the-upscaler)).
 - A frame from the deinterlace graph is handed over too, with a reference to it that the stage keeps until the frame is delivered. Its buffer comes from FFmpeg's hwframes pool, an `AVBufferPool` that hands the same buffer to the next field as soon as the last reference to the frame goes, whatever retains the `CVPixelBuffer`. So the decoder parks a clone of the frame with `PoolFrameCopier.hold(_:for:)`, the stage takes it in `submit` and lets it go in `hand`, after the pass-through copy, and the pool allocates a new buffer for the next field meanwhile. A hold no stage took is dropped when delivery returns. Without the reference the upscaler would read the next field's pixels (AE#1266 review). The decoder's own output wraps a buffer that is reused only once nothing holds it, so it needs no hold.
 - An interlaced frame is read back to memory (`av_hwframe_transfer_data`) and goes through the deinterlacer like a CPU-decoded one.
@@ -132,7 +152,22 @@ H.264, and HEVC whose `hvcC` does not open a `HardwareVideoDecoder` session (in-
 
 The option is off by default: it trades a CPU decode the device can keep up with for one more session on the hardware decoder. A 2160p50 HEVC live channel on an A10X Apple TV is the case it is for: libavcodec reaches 35 to 38 fps there.
 
-**A session only a stage moved here decodes in VideoToolbox anyway** (Sodalite#276). When the upscaler or the picture processing took a source that would otherwise have played natively (`sourceSoftwareOnlyForUpscale`, `sourceSoftwareOnlyForVideoProcessing`), the host takes the hwaccel without the option (`softwarePathPrefersVideoToolbox`). Natively VideoToolbox would have decoded that stream, so the trade above does not apply, and the CPU it saves is headroom for the stage. On an A15 Apple TV, 1080p25 H.264 under Lanczos took 72% of a core decoded on the CPU and 17% through VideoToolbox ([measurements.md](measurements.md#hardware-decode-under-the-upscaler-sodalite276)). A source that was on the software path for its own reasons (interlaced H.264, live MPEG-TS, a format AVPlayer refuses) still follows the option.
+**A session only a stage moved here decodes in VideoToolbox anyway** (Sodalite#276). When the upscaler or the picture processing took a source that would otherwise have played natively (`sourceSoftwareOnlyForUpscale`, `sourceSoftwareOnlyForVideoProcessing`), the host takes the hwaccel without the option (`softwarePathPrefersVideoToolbox`). The 8-bit PQ rule on tvOS does the same (`sourceSoftwareOnlyForEightBitPQ`). Natively VideoToolbox would have decoded that stream, so the trade above does not apply, and the CPU it saves is headroom for the stage. On an A15 Apple TV, 1080p25 H.264 under Lanczos took 72% of a core decoded on the CPU and 17% through VideoToolbox ([measurements.md](measurements.md#hardware-decode-under-the-upscaler-sodalite276)). A source that was on the software path for its own reasons (interlaced H.264, live MPEG-TS, a format AVPlayer refuses) still follows the option.
+
+### x264 4:4:4 opened mid-file
+
+x264 before build 151 wrote the 8x8 transform of 4:4:4 pictures differently from the standard. libavcodec
+decodes such a stream right only once it knows the build, which it reads from the "x264 - core N" SEI in the
+first picture. A session that opens past that picture never sees it, and every picture smears.
+
+For H.264 High 4:4:4 Predictive and CAVLC 4:4:4 Intra on demand, the host peeks the first video packet before
+the decoder opens (up to `X264BuildTag.packetsLookedAt` packets, none consumed) and opens the decoder with
+`x264_build` set to the build it names. The look runs off the main actor, and each load clears the build the
+previous one assumed. Live sessions, every other profile and a stream whose profile the probe did not find read
+nothing. Stills out of the session's own packets (`SoftwareStillExtractor`) take the build the player's decoder
+assumes. Stills that open the source (`FrameDecodeContext`) and the transcode route
+(`VideoTranscoder.sourceX264Build`) read it the same way when they open. A still taken from a cached segment does
+not have it.
 
 ### VideoToolbox output metadata
 
@@ -241,6 +276,10 @@ A seek closes the arm again. Why both conditions:
 - The first keeps an origin that delivers at exactly real time from pausing at every start. Its lead sits at its start offset.
 - The second catches a source slower than real time from the first byte. Such a source never builds that lead. Without this rule the clock would run on over a starved read-ahead with the phase at `.playing`.
 
+**A source that stops.** When the read-ahead is empty, the loop waits for the source only until the clock would reach the pause point (AE#1401). Then it stops the clock, reports the hold, and waits on. Before, it slept in the read, the clock ran on without sound or picture, and the film had moved on by the length of the outage. A `play()` during the hold does not start the clock early: the loop looks up every quarter of a second (`heldSourceWaitSeconds`) and stops it again.
+
+This needs the read-ahead, so it covers seekable network and custom sources. A local file, or a source that can only be read front to back, still reads in the loop itself.
+
 **Parked video keeps flowing.** Parked video is decoded video that waits until the renderer has room. While video is parked, the loop's read waits at most `parkedVideoReadWaitSeconds` (20 ms) for the source, then hands parked video to the renderer again. The loop is the only thread that does that, so an unbounded wait on a slow source would let the renderer run dry ([measured](measurements.md#parked-video-read-wait)).
 
 **The read gate follows the source's interleave.** The gate assumes a source that interleaves audio and video tightly, within the 4 s lead and the 256-packet cap. A source that interleaves in larger pieces gets a gate sized from that geometry (`SoftwareReadGateBudget`, AE#1079). Otherwise the next piece of the other track sits behind a held read. Then the picture freezes while the sound plays on, or the clock stalls on a full queue. Only DASH reports its interleave today (the subsegment durations from its `sidx`, see [MPEG-DASH](formats.md#mpeg-dash-on-demand)). Every other source keeps 4 s and 256 packets.
@@ -264,6 +303,14 @@ A seek closes the arm again. Why both conditions:
 
 - Why: the frames already handed over sit at or behind the stopped clock, and nothing more fits until it runs. Without this rule the gate would wait out `AudioOutput.prerollTimeout`, and the clock would stand 2 s longer with the phase already back at `.playing`.
 - A start or a seek begins with a flushed layer and still waits for `videoPrerollSeconds`.
+
+### Decode threads and the last frames
+
+libavcodec decodes software video on several frame threads, one per core and at most 16. Each thread past the first holds one frame back until more packets arrive.
+
+- **Low frame rates get fewer threads (AE#1418).** Below 8 fps the count is twice the frame rate, so the held frames stay within two seconds. At 1 fps, 16 threads held 15 s of picture. The loop reads only 4 s ahead, so the picture came late and stayed behind the sound.
+- **The end waits for the last frames (AE#1420).** At the end of an on-demand source the decoder hands over what its threads still hold. The end is reported once the clock has reached the last of those frames. A clock that does not move for 2 s ends the wait, and so do 5 s of media, in case a timestamp is broken.
+- **The position is published once more at the end.** `currentTime` otherwise follows a 0.25 s timer, and a host reading it at `.ended` would get a time from before the last frame.
 
 ### Audio channel layout and timestamps
 
@@ -333,6 +380,14 @@ Retirement is how a stopped host lets go of its renderers safely. Each software 
 - Repeated detach requests share that task.
 - A caller that reuses the same layer must await retirement before attaching it again.
 
+### Software PiP subtitle compositing
+
+While `pictureInPictureActive` is true, `SampleBufferRenderer` passes each decoded frame through `SubtitleFrameCompositor` so subtitles appear inside the system PiP window, which displays only the sample-buffer layer.
+
+- By default the compositor renders active cues with CoreText using `SubtitleCaptionStyle` and caches the resulting overlay across frames. A host can replace that drawing with its own renderer via `subtitleFrameOverlayProvider`.
+- Every failure path and IPT frame (Dolby Vision Profile 5 and AV1 10.0) passes the input buffer through untouched, and composited frames carry the source pixel aspect ratio, colour tags, and Dolby Vision metadata.
+- On iOS (excluding Mac Catalyst), `SubtitleFrameCompositor.appInBackground` is updated by the engine's lifecycle observers so compositing switches to a CPU `CIContext` while backgrounded instead of submitting Metal work, for the same reason as the deinterlace graph ([Deinterlace timing log](#deinterlace-timing-log-ae1112)).
+
 ## Optional video stages
 
 ### Low-resolution upscaling
@@ -356,7 +411,12 @@ With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `Up
 - VT can hand back another 8-bit format than the decoder's (420f against 420v). The planes hold the same codes, so Lanczos reads them as they are and writes the decoder's format (`LanczosPlaneScaler.encode(outputFormat:)`), with no copy. Only an ML output that is the target already is copied, to change its format.
 - SD stays on the separable Lanczos-3 even where its ratio repeats (`UpscalePlan.ewaAboveSD`): it runs Lanczos only as the automatic route's fallback.
 - The simulator builds no stage, so the load refuses the automatic route there (`stageNotBuilt`).
-- `.lineArt`: Anime4K's networks as Metal compute kernels, the mode and size `LoadOptions.lineArt` asks for (`LineArtStage` runs any network's pass graph, `LineArtNetwork` and the generated `LineArtNetwork+*.swift` hold them), then a bilinear resample. Each network compiles on first use (`LineArtKernels`), so a session never compiles the large networks it does not run.
+- `.lineArt`: Anime4K's networks as Metal compute kernels, the mode and size `LoadOptions.lineArt` asks for (`LineArtStage` runs any network's kernel graph, `LineArtNetwork` and the generated `LineArtNetwork+*.swift` hold them), then a bilinear resample. Each network compiles on first use (`LineArtKernels`), so a session never compiles the large networks it does not run.
+  - **Shared kernels.** Passes that read the same textures share one kernel (the L networks' pairs). An upscale network's residual passes run inside its output kernel, which also applies the highlight clamp, so neither the residuals nor a separately clamped 2x picture are stored.
+  - **Blocks per thread.** Most 3x3 passes of the S and M networks write a block of 2x2, 2x1 or 1x2 samples per thread and share the reads between them (`LineArtNetwork.Pass.block`).
+  - **Odd sizes.** A picture with an odd width or height runs pipelines of its own, whose last blocks handle the edge. A mid-stream change to a size whose pipelines are not compiled builds the stage on the build queue, and frames pass through until it is in, as for EWA.
+  - **Same output.** The picture is the same, bit for bit, as with one kernel per pass and one sample per thread, shown on an M1 and an M1 Max. `LineArtFusedKernelTests` checks it for all 12 networks and both output kernels, on whatever GPU runs the suite.
+  - **When that test fails on a GPU.** The block shapes are measured, since a compiler may group a sum differently in a block. Give the failing kernel a smaller block in `BLOCKS` in `Scripts/generate-line-art-shader.py` and run the generator again.
 - `.lanczos`: Lanczos-3 on the Y'CbCr planes, rows then columns in one kernel per plane, straight to the target (`LanczosPlaneScaler`, taps from `LanczosTaps`). No RGB texture and no colour arithmetic.
 - `.lanczos` with `LoadOptions.ewaLanczos`: libplacebo's EWA Lanczos on the same planes, one radial pass per plane (`EWAPlaneScaler`, weights from `EWATaps`). Only where the ratio repeats every 4 outputs or fewer (`EWATaps.repeats`), with a kernel generated for the plan and its weights compiled in; a target within 8 samples of such a ratio takes it, centered with a black border. Every other ratio runs the separable Lanczos-3, since EWA there costs ten times as much. See [api.md, `ewaLanczos`](api.md#ewalanczos).
 - The stage returns nil whenever the original frame should go out instead. Its VideoToolbox session is built off the decode thread (about 4 s cold on Apple TV), and frames pass through unchanged until it is ready.
@@ -388,6 +448,7 @@ Only a Lanczos stage does this (EWA included, which runs the separable kernel fo
 - That kernel is `frameChainRoundTripWide` when the width and the picture's x origin are multiples of 4: it reads and writes four luma samples per texel and folds the colour arithmetic, 2.7 ms per 4K frame on the A12. Otherwise `frameChainRoundTrip`, one sample per access, 4.0 ms.
 - Every other chain keeps the two passes: a stage reads its neighbours from that texture.
 - Both paths give the same picture: luma unchanged, chroma within one code value.
+- Working textures are `rgba16Float`, except line art's two highlight-clamp statistics textures, which hold one luma maximum per sample and are `r16Float`: a quarter of the bytes, the same values ([Measurements › Line-art statistics in one channel](measurements.md#line-art-statistics-in-one-channel)).
 
 **Chroma siting.** Every scaler reads the 4:2:0 chroma where the frame's tag puts it and writes it back at the same spot (`ChromaSiting`, from `kCVImageBufferChromaLocationTopFieldKey`, else the bottom-field key). The output buffer keeps the input's tag, so the two have to agree.
 
@@ -477,7 +538,7 @@ See [dolby-vision-fel.md, 5.2 Routing](dolby-vision-fel.md#52-routing) and [5.2.
 
 ### Two frames in flight on the GPU
 
-`PipelinedFrameStage` (AE#957) runs the per-frame GPU stages: the upscaler and the picture processing. It keeps up to two frames on the GPU at once, so the GPU does not sit idle between one frame and the next.
+`PipelinedFrameStage` (AE#957) runs the per-frame GPU stages: the upscaler and the picture processing. Without either it runs the pool copy ([above](#the-pool-copy-without-the-upscaler)). It keeps up to two frames on the GPU at once, so the GPU does not sit idle between one frame and the next.
 
 - The decoder's frame handler encodes the frame's GPU work, commits it and returns. The frame goes to the renderer when its work has completed.
 - Frames leave in the order they were decoded. A frame that needs no GPU waits for the frames ahead of it. With nothing ahead, it goes out on the decoder's thread, as before.
@@ -560,6 +621,16 @@ The channel layout and timestamp rules of the PCM decode are under [Audio channe
 - A host that wants a compressed sound sets it with `AudioShaping`, the same on both paths.
 - E-AC-3 JOC on this host goes through Apple's converter (`SoftwareEAC3AtmosDecoder`) or stays compressed, so it was never affected.
 
+## Video frame tap
+
+`installVideoFrameTap()` (AE#1383) gives the host small pictures of the running title. On this path `SampleBufferRenderer` offers every frame the display queue accepted to `VideoFrameTapWorker`, before subtitles are drawn on it.
+
+- The worker takes at most one frame per `1/maxFPS` of source time and shrinks it at once on its own queue, so the decoder gets its buffer back. It holds two decoder buffers at most and drops frames beyond that.
+- Frames are handed over before they are due. The small copies wait until the master clock reaches them. A flush (a seek) drops the waiting ones by its generation number.
+- The colour conversion is done with tables in `VideoFrameTapColour`. Going through a `CGImage` cost about 20 ms of CPU per frame on an M1, because its colour pipeline is set up again for every image.
+
+The native path pulls from an `AVPlayerItemVideoOutput` that stays on the item while the tap may read. What the host sees is in [API › The video frame tap](api.md#the-video-frame-tap).
+
 ## Audio tap
 
 The audio tap gives the host app a copy of the audio that is playing. `installAudioTap()` (#95) returns an `AsyncStream<AudioTapBuffer>` of decoded playback audio:
@@ -637,9 +708,13 @@ The native stream-copy path's live recovery (reconnect overlap, the replay bound
 Live sources, and VOD sources that cannot seek, jump their timestamps at programme boundaries, ad breaks and recording chunks. The software host folds each jump away, so decoders, renderers, the DVR ring and the live edge all see one continuous timeline. Both the DVR reader and the combined demux loop do this through `LiveTimelineFold`.
 
 - A jump is a step of 10 s or more between two packets of the same stream. The stream's offset moves by the jump, minus one packet's spacing.
+- On a live source a forward jump of 2 s or more folds too, when both streams make it. A provider that reconnects upstream resumes several seconds later, and unfolded the clock runs that gap over a frozen picture.
+- Such a short fold is provisional until the second stream makes the jump as well. If that stream instead plays on for 1 s past the point the jump left from, the gap was loss in the first stream alone and its fold is taken back. The packets of that stream read in between were timed the length of the gap too early.
+- A short jump that returns within 10 s, a run of packets stamped a few seconds ahead, undoes its fold. A stream whose packets lie 1 s or more apart, a radio channel's still picture, opens no short fold of its own; it takes over the other stream's.
 - **Video and audio each find their own jumps** (AE#1053). An MPEG-TS splice does not move both streams at the same byte, so a fold keyed on video alone put the audio packets read between the two seams a whole jump off the clock. On a +347 s spike that left AC-3 queued 347 s ahead of the clock and the session silent until a retune.
 - When the second stream reaches a jump the first one already crossed, it takes over that stream's offset exactly, so a splice keeps the two in sync to the tick. The test is closeness: its own estimate within 1 s of the other stream's offset.
-- Each jump logs one `[SWHost] PTS discontinuity #n (reader|demux, video|audio)` line, capped at 40 per session. `(adopted from the other stream)` marks the second stream of a splice.
+- The recording lookback keeps source packets as they came. `LiveFoldAxis` maps a session position to them, with its own offset for each side of a short jump. A jump that clears the lookback starts the axis over.
+- Each jump logs one `[SWHost] PTS discontinuity #n (reader|demux, video|audio)` line, capped at 40 per session. `(adopted from the other stream)` marks the second stream of a splice, and `fold taken back` a short fold that turned out to be loss.
 - The live read-ahead measures its reservoir on raw timestamps, upstream of the fold. A distance past any fill it could have built (forward window + 10 s) counts as a jump, not as a full reservoir, so a spike no longer parks the producer. The VOD cache keeps the old reading, because a cached seek back legitimately leaves more stored than the window.
 
 **Where the video decoder is flushed.** A video jump needs the decoder drained and flushed, after the pre-jump packets and before the first post-jump one. On the combined loop's parked route that first packet carries a mark, and the flush runs when it reaches the head of the parked queue. The loop keeps reading audio meanwhile. It used to wait on the spot for the whole parked queue (~3.5 s of video), read no audio, and lose most of a 4 s audio lead at every jump (down to 0.33 s, measured). With the mark, a spike and a +5000 s splice both keep the lead at its no-jump level (3.30 s and 3.09 s minimum against 3.37 s). The audio decoder is still flushed when the video jump is read.
@@ -672,8 +747,8 @@ Ordinary live software playback with audio uses `DirectLiveAudioReadAhead` on th
 
 - Without it, a source slower than real time let the clock run past every sample it had. Sound stopped, every late frame was dropped, and the phase stayed `.playing` until the host reloaded. Measured with `aetherctl play --live --sw` on a paced 1080p25 TS origin, a 6 s stall left audio and video 3.5 s behind the clock for the rest of the session, and an origin at 80 % speed lost 0.2 s per second without end. With the rule the stall costs one rebuffer, the 80 % origin one rebuffer every 10 s, and neither drops a frame.
 - Unlike the VOD loop there is no pause arm. A queue to read dryness off already separates a dry source from decode lag, and the live join starts with about 2.5 s of lead, so a source that delivers in exactly real time never comes near 0.15 s.
-- The consumer is the only thread that can pause the clock. While the clock runs, its wait on an empty source ends where the clock would reach the underrun point (`directLiveSourceWaitSeconds`), so a full stall is caught too. While the clock stands (paused, held for the rebuffer, not armed yet) the wait has no limit, so an empty source still does not poll. Background audio never takes the pause (it paces on its own renderer), so it sleeps the same way.
-- A host `play()` or `setRate` during the hold starts the clock while the hold is still on. Such a running clock is judged by the underrun rule again, so a source that is still dry pauses it once more.
+- The consumer is the only thread that can pause the clock. While the clock runs, its wait on an empty source ends where the clock would reach the underrun point (`sourceWaitSeconds`), so a full stall is caught too. While the clock stands (paused, held for the rebuffer, not armed yet) the wait has no limit, so an empty source still does not poll. Background audio never takes the pause (it paces on its own renderer), so it sleeps the same way.
+- A host `play()` or `setRate` during the hold starts the clock while the hold is still on. Such a clock is judged by the underrun rule again. If the source is still dry and the lead is under 0.15 s, the clock pauses once more. Otherwise the hold ends as soon as the lead is back at the underrun point (0.15 s), because a real-time source never builds 2 s of lead under a running clock. The next underrun is a normal hold and waits for 2 s again, unless the host restarts the clock once more. The rule reads the rate the engine last commanded (`AudioOutput.isCommandedToRun`), because the synchronizer can still report the old rate just after the pause.
 - A resume can come before 2 s of lead. A paused clock takes no video, so parked video fills its 4 MiB budget, and the loop lifts the hold rather than wait on a renderer that only a running clock drains. At high bitrates (around 20 Mbit/s) that budget holds about 1.5 s.
 - At the end of a finite source the loop lifts the hold and waits for the parked video to drain. While playing it stops waiting once the whole tail lies behind the clock, frees it and ends (`SoftwareEndOfMediaClock.parkedTailIsBehindClock`). Such a tail is late to the last frame, and a clock that did not start again (seen on a CI runner) never takes a late frame. A tail still partly ahead of the clock is waited for, and so is a paused session. The VOD loop keeps waiting, so a slow decoder still hands its late tail over.
 - A clock that armed off video because the audio never produced a buffer (#337) has no lead to lose and never pauses.
@@ -684,6 +759,8 @@ Ordinary live software playback with audio uses `DirectLiveAudioReadAhead` on th
 - A source back from a stall can deliver seconds of audio before its video. Held on the audio alone, the loop stopped reading with 10 s of audio ahead and the parked video ran out. The picture fell 3 s behind the clock, then jumped ahead once the audio lead was back at 4 s.
 - `[SWHost] AE#1145 read gate stays open for starved video` marks each stretch with both leads.
 - Only this route passes a video lead. The VOD loop and the DVR feeder keep the audio rule.
+
+**Every audio track is kept for a switch.** The loop reads all audio tracks and decodes one. `LiveSoundBacklog` keeps the last 16 s of each, longer than the 12 s ceiling above, because a switch has to start the new track at the clock and not at the read position. That costs 768 KB for a 384 kbit/s track. The loop looks for a new pick at the top of each pass, and a pick ends a wait at the read gate or on an empty source. It then flushes the queued audio and feeds the new track's kept packets from 0.25 s past the clock. A timestamp jump is found in each kept track on its own (`LiveAlternateFolds`), so the packets around it stay usable. The host side is in [Switching audio tracks](api.md#switching-audio-tracks).
 
 **Memory budgets.** The forward store and the parked-video queue use fixed in-memory pacing budgets, independent of `sessionCacheByteBudget`, free disk space and disk-retention claims.
 
