@@ -37,6 +37,28 @@ final class SubtitleFrameCompositor: @unchecked Sendable {
         return cues.filter { $0.startTime <= subtitleTime && subtitleTime < $0.endTime }
     }
 
+    /// The cues as this window can show them. Under `LoadOptions.preserveASSMarkup` an ASS cue is its raw
+    /// event line, meant for the host's own renderer, which does not draw here: it becomes plain text, as
+    /// in the native route's WebVTT rendition. A line a script repeats on several layers (a blurred copy
+    /// under the text) is drawn once, and one that only draws shapes is left out. Other cues stay as they are.
+    nonisolated static func plainTextCues(_ cues: [SubtitleCue]) -> [SubtitleCue] {
+        var shown = Set<String>()
+        return cues.compactMap { cue in
+            guard case .text(let text) = cue.body else { return cue }
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            guard lines.contains(where: { SubtitleRectText.isASSEventLine($0) }) else { return cue }
+            let plain = lines
+                .compactMap {
+                    SubtitleRectText.isASSEventLine($0)
+                        ? SubtitleRectText.plainText(fromASSEventLine: String($0)) : String($0)
+                }
+                .joined(separator: "\n")
+            guard !plain.isEmpty, shown.insert(plain).inserted else { return nil }
+            return SubtitleCue(id: cue.id, startTime: cue.startTime, endTime: cue.endTime,
+                               body: .text(plain), placement: cue.placement)
+        }
+    }
+
     /// Default look: readable in a small window, resolution-independent.
     nonisolated static func textLayout(frameWidth: CGFloat, frameHeight: CGFloat,
                                        sizeScale: Double = 1) -> TextLayout {
@@ -325,7 +347,8 @@ final class SubtitleFrameCompositor: @unchecked Sendable {
             if let cacheHit {
                 overlay = cacheHit
             } else {
-                guard let rendered = Self.renderOverlay(for: active, frameWidth: CGFloat(width), frameHeight: CGFloat(height),
+                guard let rendered = Self.renderOverlay(for: Self.plainTextCues(active),
+                                                         frameWidth: CGFloat(width), frameHeight: CGFloat(height),
                                                          style: style) else {
                     logFailureOnce("overlay render failed")
                     return buffer

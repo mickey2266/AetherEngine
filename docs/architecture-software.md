@@ -425,6 +425,7 @@ Retirement is how a stopped host lets go of its renderers safely. Each software 
 While `pictureInPictureActive` is true, `SampleBufferRenderer` passes each decoded frame through `SubtitleFrameCompositor` so subtitles appear inside the system PiP window, which displays only the sample-buffer layer.
 
 - By default the compositor renders active cues with CoreText using `SubtitleCaptionStyle` and caches the resulting overlay across frames. A host can replace that drawing with its own renderer via `subtitleFrameOverlayProvider`.
+- Under `preserveASSMarkup` an ASS cue carries its raw event line, which the compositor draws as plain text: no colours, fonts or positions. A line repeated on several layers is drawn once, and one that only draws shapes is left out. A host that wants the script's own look supplies a provider.
 - Every failure path and IPT frame (Dolby Vision Profile 5 and AV1 10.0) passes the input buffer through untouched, and composited frames carry the source pixel aspect ratio, colour tags, and Dolby Vision metadata.
 - On iOS (excluding Mac Catalyst), `SubtitleFrameCompositor.appInBackground` is updated by the engine's lifecycle observers so compositing switches to a CPU `CIContext` while backgrounded instead of submitting Metal work, for the same reason as the deinterlace graph ([Deinterlace timing log](#deinterlace-timing-log-ae1112)).
 

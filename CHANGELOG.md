@@ -12,6 +12,11 @@ the public-API contract.
 
 ### Fixed
 
+- **ASS subtitles are readable in software Picture in Picture under `preserveASSMarkup`.** The window showed the raw
+  event line (`45,4,Default,,0,0,0,,Text{...}`), as the frame compositor drew each cue's text as it was. It now draws
+  plain text, as the native route's rendition does, and a line repeated on several layers once. See
+  [Architecture › Software PiP subtitle compositing](docs/architecture-software.md#software-pip-subtitle-compositing).
+
 - **A forward seek reads through up to 32 MB of the open connection, and never less than 8 MB.** Upstream 7.83's
   cutoff could shrink to 256 KB on a slow link and never grew past 8 MB, so a fast link with a slow first byte
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last

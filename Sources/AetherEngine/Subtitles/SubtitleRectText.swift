@@ -68,6 +68,14 @@ enum SubtitleRectText {
         return cleanASSBody(l)
     }
 
+    /// Whether a line is a raw ASS event (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`).
+    /// Its numeric fields have to be numbers, and one of the named fields not, or a line that counts would pass.
+    static func isASSEventLine(_ line: some StringProtocol) -> Bool {
+        let parts = line.split(separator: ",", maxSplits: 8, omittingEmptySubsequences: false)
+        return parts.count == 9 && [0, 1, 4, 5, 6].allSatisfy { Int(parts[$0]) != nil }
+            && [2, 3, 7].contains { Int(parts[$0]) == nil }
+    }
+
     /// Raw ASS event line exactly as libavcodec hands it over (`ReadOrder,Layer,Style,...,Text`, tags + escapes intact), for the `preserveASSMarkup` path; nil when the rect carries no ASS payload (bitmap or plain-text-only rects).
     static func rawASSLine(for rect: UnsafeMutablePointer<AVSubtitleRect>) -> String? {
         guard let assPtr = rect.pointee.ass else { return nil }
