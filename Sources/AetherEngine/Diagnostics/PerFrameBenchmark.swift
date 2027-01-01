@@ -299,6 +299,9 @@ struct PerFrameBenchmark {
               let frame = Self.makeFrame(width: source.width, height: source.height,
                                          format: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         else { return Self.skipped(name, "no plan or no \(source.width)x\(source.height) NV12 buffer") }
+        if upscaleCase.ewa != nil, !FrameUpscaler.runsEWA(on: MTLCreateSystemDefaultDevice()) {
+            return Self.skipped(name, "EWA Lanczos does not run on this GPU")
+        }
         plan.ewa = upscaleCase.ewa
         plan.lineArt = upscaleCase.lineArt
         let stage: UpscaleBenchmarkStage
@@ -316,7 +319,11 @@ struct PerFrameBenchmark {
             if let times = try? stage.process(frame) { steps.append(times) } else { failures += 1 }
         }
         func median(_ key: KeyPath<FrameUpscaler.StageTimes, Double>) -> Double {
-            let sorted = steps.map { $0[keyPath: key] }.sorted()
+            // A loop, not `map`: Xcode 26.6 takes `key` in that closure for a possible data race and fails a
+            // Release build (AE#1507).
+            var sorted: [Double] = []
+            for times in steps { sorted.append(times[keyPath: key]) }
+            sorted.sort()
             return sorted.isEmpty ? 0 : sorted[sorted.count / 2] * 1000
         }
         var note = Self.describe(stage.plan)

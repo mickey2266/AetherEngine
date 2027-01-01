@@ -87,6 +87,8 @@ final class NativeAVPlayerHost {
     /// AE#1356: whether an AirPlay receiver was handed this session's master, so a refusal still has the
     /// media playlist to go to. Set by the engine at mount.
     var receiverHoldsMaster: (@MainActor () -> Bool)?
+    /// AE#1541: the receiver refused the master with an error and now has the media playlist, the last one.
+    var receiverHoldsLastPlaylist: (@MainActor () -> Bool)?
     /// AE#561: what the session can still offer when AVPlayer refuses the media, answered by the
     /// engine because the host owns none of it. Set at mount, read only while classifying a failure.
     var softwarePathAvailability: (@MainActor () -> SoftwarePathEscalation.Availability?)?
@@ -251,6 +253,13 @@ final class NativeAVPlayerHost {
 
     func markPlayedForTesting() { hasEverPlayed = true }
 
+    func setMountForTesting(start: Double?, clock: Double) {
+        receiverStart = start
+        playedSeconds = 0
+        lastPlayedTick = nil
+        renderedTime = clock
+    }
+
     /// Stands in for an item that reports a seekable range, without opening media.
 
     func setSeekableRangeForTesting(start: Double, end: Double) {
@@ -397,13 +406,22 @@ final class NativeAVPlayerHost {
     /// AE#1356: the current item failed because the AirPlay receiver refused the master.
     var startupReceiverRefused: Bool {
         guard let item = playerItem, item.status == .failed else { return false }
-        return receiverRefusalRoute(item.error as NSError?) != nil
+        return receiverHoldsMaster?() == true && receiverRefusalRoute(item.error as NSError?) != nil
     }
 
     func receiverRefusalRoute(_ error: NSError?) -> ItemFailureRoute? {
-        guard let error, AirPlayPlaylistDecision.isReceiverRefusal(error),
-              receiverHoldsMaster?() == true else { return nil }
+        guard let error, receiverHoldsMaster?() == true || receiverHoldsLastPlaylist?() == true,
+              AirPlayPlaylistDecision.isReceiverRefusal(error)
+                || AirPlayPlaylistDecision.isReceiverDisplayRefusal(error, clockMoved: clockHasRun)
+        else { return nil }
         return .receiverRefusal(code: error.code)
+    }
+
+    /// Where an item its receiver refused goes on. The receiver can report 0 after the flicker to
+    /// `.playing`, which is not the resume position (`receiverClockIsAStart`).
+    func positionAfterReceiverRefusal(currentTime: Double) -> Double {
+        guard let receiverStart, !clockHasRun, currentTime < receiverStart - 5 else { return currentTime }
+        return receiverStart
     }
 
     private func displayRejectionCode(of item: AVPlayerItem) -> Int? {
@@ -447,6 +465,22 @@ final class NativeAVPlayerHost {
     private var mountSeekPending = false
     /// AE#1356: where this item was mounted, until it plays or somebody seeks. See `receiverClockIsAStart`.
     private var receiverStart: Double?
+    /// AE#1541: how long this item's clock has run while playing, and the tick before. A flicker to
+    /// `.playing` leaves it at 0. Jumps do not count, so a seek is neither a start nor undoes one.
+    private var playedSeconds: Double = 0
+    private var lastPlayedTick: Double?
+    private var clockHasRun: Bool { playedSeconds >= AirPlayPlaylistDecision.startedClockAdvance }
+
+    nonisolated static func playedSeconds(_ played: Double, tick: Double, previous: Double?) -> Double {
+        guard let previous, tick > previous, tick - previous < 2 else { return played }
+        return played + tick - previous
+    }
+
+    func notePlayedTick(_ clock: Double, playing: Bool) {
+        guard playing else { lastPlayedTick = nil; return }
+        playedSeconds = Self.playedSeconds(playedSeconds, tick: clock, previous: lastPlayedTick)
+        lastPlayedTick = clock
+    }
     /// AE#1247: the item time of the last seek, the mount seek and AVPlayer's own jumps (AVKit, Control
     /// Center) included. AVPlayer's first loaded range after an exact seek opens here, which the #418
     /// readings must not take for a placement.
@@ -541,7 +575,8 @@ final class NativeAVPlayerHost {
     /// Somebody pressed play since, the resume after a call included.
     func endSystemStop() { systemStopAt = nil }
 
-    /// Whether an item swapped in under the running session may start.
+    /// Whether an item swapped in under the running session may start. Also half of what the AirPlay start
+    /// watches ask (`airPlayStartWatchMayJudge`).
     var playsAfterSwap: Bool { playIntent && systemStopAt == nil }
 
     /// A player that runs a second later was not stopped, or somebody started it on AVPlayer itself.
@@ -818,6 +853,8 @@ final class NativeAVPlayerHost {
         mountSeekPending = Self.mountHoldsClock(inPlaceSwap: inPlaceSwap, skipInitialSeek: skipInitialSeek,
                                                 startPosition: startPosition, isLive: contract.isLive)
         receiverStart = skipInitialSeek || contract.isLive ? nil : startPosition
+        playedSeconds = 0
+        lastPlayedTick = nil
         // A swap keeps the outgoing item's clock, which already reads the place it holds. A fresh
         // mount has nothing there yet, so it states the place it is mounted at until the landing.
         if mountSeekPending, !inPlaceSwap, let startPosition {
@@ -1327,6 +1364,8 @@ final class NativeAVPlayerHost {
                     category: .engine
                 )
                 self.playIntent = intent
+                // AVKit's play button after a call comes past play() above.
+                if reason == .setRateCalled, rate != 0 { self.endSystemStop() }
             }
         }
         notificationObservers.append(rateObs)
@@ -1341,6 +1380,7 @@ final class NativeAVPlayerHost {
                 guard let self, self.sessionID == sid else { return }
                 if self.mountSeekPending { return }
                 self.forgetSystemStopIfPlaying()
+                self.notePlayedTick(value, playing: self.avPlayer.timeControlStatus == .playing)
                 if let start = self.receiverStart,
                    Self.receiverClockIsAStart(value, mountedAt: start, hasPlayed: self.hasEverPlayed,
                                               external: AetherEngine.externalPlaybackActive(self)) { return }
@@ -1716,8 +1756,8 @@ final class NativeAVPlayerHost {
                                                        domain: failureError?.domain)
         case .receiverRefusal(let refusal):
             EngineLog.emit(
-                "[NativeAVPlayerHost] #\(sessionID) the AirPlay receiver refused the master (code=\(refusal)); "
-                + "signalling engine for the media playlist instead of surfacing", category: .engine)
+                "[NativeAVPlayerHost] #\(sessionID) the AirPlay receiver refused the playlist (code=\(refusal)); "
+                + "signalling the engine instead of surfacing", category: .engine)
             pendingReceiverRefusal = DisplayRejection(code: refusal, message: desc, domain: failureError?.domain)
         case .stereoRefusal:
             stereoRefusalFallbackArmed = false
@@ -2756,6 +2796,7 @@ final class NativeAVPlayerHost {
 
     func play() {
         endTransportRestart()
+        endSystemStop()
         // Set intent before play() so readyToPlay observer can re-assert if the replaceCurrentItem swap swallowed it.
         playIntent = true
         // Call play() immediately (no defer-until-ready): item.status never advances past .unknown until AVPlayer is told to play.
@@ -3046,45 +3087,87 @@ final class NativeAVPlayerHost {
                 }
             }
             // Zero tolerances: unbounded tolerances caused AVPlayer to land on arbitrary sync samples for loopback HLS-fMP4 (openradar 44904505).
-            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player = avPlayer] finished in
-                // Sample at completion, before a busy main actor can let playback advance far
-                // enough to make a successful seek appear to have missed the target.
-                let actual = player?.currentTime().seconds ?? .nan
-                Task { @MainActor in
-                    guard let self else {
-                        if resumeGuard.claim() { cont.resume(returning: false) }
-                        return
-                    }
-                    let landed = gen == self.seekGeneration && Self.seekCompletionReachedTarget(
-                        finished: finished, actual: actual, target: seconds)
-                    // Settle the clock on a real landing even if the deadline already returned (late landing).
-                    // Superseded seek: leave the newer generation's flags intact.
-                    if gen == self.seekGeneration {
-                        self.seekInFlight = false
-                        if actual.isFinite {
-                            self.currentTime = actual
-                            if finished { self.latestSeekCompletionSeconds = actual }
-                            // #49: settle renderedTime so sourceTime settles immediately, BUT only when the
-                            // landed frame is actually presented (playing or paused shows the target frame).
-                            // #123: while still buffering toward the target (`waitingToPlayAtSpecifiedRate`)
-                            // the picture is frozen behind it and `landed` is the target the player accepted,
-                            // not the on-screen frame; stamping it parks renderedTime (and thus sourceTime)
-                            // ahead of the picture for the whole chase, because the 100ms periodic observer is
-                            // silent while waiting and cannot walk it back. Hold renderedTime on the frozen
-                            // frame; the observer settles it to the target when playback resumes.
-                            if landed, AetherEngine.seekLandingSettlesToTarget(
-                                bufferingTowardTarget: self.isBufferingTowardSeekTarget) {
-                                self.latestSeekRenderedTimePublished = true
-                                self.renderedTime = actual
-                            }
-                        }
-                        self.startVODPromptlyIfHolding()
-                    }
-                    EngineLog.emit("[NativeAVPlayerHost] seek completion target=\(String(format: "%.2f", seconds)) actual=\(String(format: "%.2f", actual)) finished=\(finished) landed=\(landed) current=\(gen == self.seekGeneration)", category: .engine)
-                    if resumeGuard.claim() { cont.resume(returning: landed) }
+            issueSeek(to: target, askedFor: seconds, generation: gen, resumeGuard: resumeGuard, continuation: cont)
+        }
+    }
+
+    /// Issues the AVPlayer seek of `seek(to:deadlineSeconds:)` and settles it. `askedFor` stays the
+    /// caller's position when a refused start is asked again a moment later.
+    private func issueSeek(to target: CMTime, askedFor seconds: Double, generation gen: UInt64,
+                           resumeGuard: SeekResumeGuard, continuation cont: CheckedContinuation<Bool, Never>) {
+        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player = avPlayer] finished in
+            // Sample at completion, before a busy main actor can let playback advance far
+            // enough to make a successful seek appear to have missed the target.
+            let actual = player?.currentTime().seconds ?? .nan
+            Task { @MainActor in
+                guard let self else {
+                    if resumeGuard.claim() { cont.resume(returning: false) }
+                    return
                 }
+                if gen == self.seekGeneration, Self.startWasRefused(
+                    finished: finished, asked: target.seconds, actual: actual,
+                    seekableStart: self.seekableStart, seekableEnd: self.seekableEnd) {
+                    EngineLog.emit("[NativeAVPlayerHost] AVPlayer refused the start of a playlist that has ended "
+                        + "(at \(String(format: "%.2f", actual)), seekable from \(String(format: "%.2f", self.seekableStart))); "
+                        + "asking for \(Self.startPastRefusalSeconds)s", category: .engine)
+                    self.issueSeek(to: CMTime(seconds: Self.startPastRefusalSeconds, preferredTimescale: 600),
+                                   askedFor: seconds, generation: gen, resumeGuard: resumeGuard, continuation: cont)
+                    return
+                }
+                let landed = gen == self.seekGeneration && Self.seekCompletionReachedTarget(
+                    finished: finished, actual: actual, target: seconds)
+                // Settle the clock on a real landing even if the deadline already returned (late landing).
+                // Superseded seek: leave the newer generation's flags intact.
+                if gen == self.seekGeneration {
+                    self.seekInFlight = false
+                    if actual.isFinite {
+                        self.currentTime = actual
+                        if finished { self.latestSeekCompletionSeconds = actual }
+                        // #49: settle renderedTime so sourceTime settles immediately, BUT only when the
+                        // landed frame is actually presented (playing or paused shows the target frame).
+                        // #123: while still buffering toward the target (`waitingToPlayAtSpecifiedRate`)
+                        // the picture is frozen behind it and `landed` is the target the player accepted,
+                        // not the on-screen frame; stamping it parks renderedTime (and thus sourceTime)
+                        // ahead of the picture for the whole chase, because the 100ms periodic observer is
+                        // silent while waiting and cannot walk it back. Hold renderedTime on the frozen
+                        // frame; the observer settles it to the target when playback resumes.
+                        if landed, AetherEngine.seekLandingSettlesToTarget(
+                            bufferingTowardTarget: self.isBufferingTowardSeekTarget) {
+                            self.latestSeekRenderedTimePublished = true
+                            self.renderedTime = actual
+                        }
+                    }
+                    self.startVODPromptlyIfHolding()
+                }
+                EngineLog.emit("[NativeAVPlayerHost] seek completion target=\(String(format: "%.2f", seconds)) actual=\(String(format: "%.2f", actual)) finished=\(finished) landed=\(landed) current=\(gen == self.seekGeneration)", category: .engine)
+                if resumeGuard.claim() { cont.resume(returning: landed) }
             }
         }
+    }
+
+    /// Where a refused start is asked for instead: past zero, inside the first frames.
+    nonisolated static let startPastRefusalSeconds = 0.05
+
+    /// An EVENT playlist that gains its ENDLIST while it plays can leave AVPlayer with a seekable range
+    /// collapsed onto the end. Every seek to exactly zero is then answered `finished == false` at once,
+    /// with the playhead left where it was, while any later position still lands (measured on tvOS 26.6.1).
+    /// A live window that merely slid past zero is wider than that and is left alone.
+    /// The second ask is past zero, so it can never be taken for another refusal.
+    nonisolated static func startWasRefused(finished: Bool, asked: Double, actual: Double,
+                                            seekableStart: Double, seekableEnd: Double) -> Bool {
+        !finished && asked <= 0 && actual.isFinite && actual > 0.75
+            && rangeIsCollapsedOntoEnd(seekableStart: seekableStart, seekableEnd: seekableEnd)
+    }
+
+    nonisolated static func rangeIsCollapsedOntoEnd(seekableStart: Double, seekableEnd: Double) -> Bool {
+        seekableStart > 0.75 && seekableEnd - seekableStart < 1
+    }
+
+    /// `canSeek` on the remote HLS route. AVPlayer still lands seeks while its range is collapsed onto
+    /// the end, so that range is no reason to take a scrubber away.
+    var itemRangeAcceptsSeeks: Bool {
+        seekableEnd > seekableStart
+            || Self.rangeIsCollapsedOntoEnd(seekableStart: seekableStart, seekableEnd: seekableEnd)
     }
 
     /// A callback can report an interrupted seek or a clamp to the old position. Neither is a

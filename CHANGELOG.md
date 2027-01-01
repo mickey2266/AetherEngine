@@ -29,6 +29,81 @@ the public-API contract.
   reconnected for skips it could have read through in less time. The cutoff is now the link rate times the last
   request's time to first byte, kept between 8 MB and 32 MB, and the landing prefetch reads the same cutoff. See
   [Architecture › Source connections](docs/architecture-native.md#source-connections).
+
+## [8.1.0] - 2027-01-01
+
+### Added
+
+- **A screenshot of a Dolby Vision title keeps HDR (AetherPlayer#22, asked for by mann-127).** `captureDisplayedFrame()`
+  returned `pixelBuffer` only for a frame read off the screen, which Dolby Vision never is, so such a title gave an 8-bit
+  sRGB image and nothing else. Every decoded capture now carries the frame in its own depth and colour as well. Profiles
+  7, 8 and AV1 10.1 / 10.4 give their HDR10 or HLG base layer, Profile 5 and AV1 10.0 are reshaped to 10-bit BT.2020 PQ
+  (`DolbyVisionStillReshaping` trait). A host that took a nil buffer as the sign of the `.decoded` route reads `route`
+  instead. See [api.md](docs/api.md#the-frame-on-screen).
+
+### Changed
+
+- **Profile 5 and AV1 Profile 10.0 stills are converted on all cores.** A 4K one takes about a second on an M1.
+
+### Fixed
+
+- **`canSelectSecondarySubtitleTrack(index:)` is true for embedded SubRip, PGS, DVB, DVD and teletext tracks (AE#1550,
+  reported by @secunit404).** It looked the track's codec up under a name the demuxer does not use, so it said no to tracks that
+  `selectSecondarySubtitleTrack(index:)` shows.
+- **A 1080p film starts at once on an Apple TV 4K 1st gen with EWA Lanczos on.** On its A10X the EWA kernel hung the GPU for about
+  5.5 s at a time, so the picture stood still until the stage switched itself off after three failures. GPUs older than A11 now
+  run the separable Lanczos-3 for such a plan. On every other device, one GPU hang ends EWA for the process instead of three
+  failures in a row. See [api.md](docs/api.md#ewalanczos). Reported by DerPicknicker on Discord.
+- **A Dolby Vision profile no Apple decoder takes plays its base layer.** HEVC with a record outside the routed profiles (measured:
+  profile 2, compatibility 4) was refused with `unsupportedDVProfile`, although its base layer is ordinary HEVC. When the record
+  says that a base layer is present and compatible (1 HDR10, 2 SDR, 4 HLG), it now plays as plain `hvc1` in that range, as
+  profile 8.2 does. `videoFormat` and the display request name that range too. A profile without a compatible base layer is
+  still refused. Thanks to @playovahq (PR #1539).
+- **A seek to the start lands after a playlist has ended under the player.** When an `EVENT` playlist gains its `EXT-X-ENDLIST`
+  during playback, AVPlayer can be left with a seekable range collapsed onto the end, and it then refuses every seek to exactly
+  zero while later positions still land. The title played on to its end and stood there. Such a refusal is now asked again once,
+  at 0.05 s, and `canSeek` stays true in that state. Thanks to @playovahq (PR #1540).
+- **An Apple TV in SDR that refuses an HDR master over AirPlay gets the media playlist (AE#1541, reported by @RootBloader).** The
+  sender's item failed with `-11868` after a flicker to playing. The engine waited for a recovery that never came, so the TV kept
+  its spinner. With the master on the receiver and nothing played yet, `-11868` and `-11848` now count as its refusal. The watch
+  for a receiver that stays silent also ended before `play()` when the host loads paused. It waits for it now. A call or Siri right
+  after `play()` no longer counts as a refusal, there and on the transcode route. Confirmed on an Apple TV in SDR by @RootBloader.
+- **An AV1 file loaded paused with an Apple TV already on the route is transcoded for it (AE#1542, reported by @RootBloader).** The
+  check at the end of `load` ran before a paused load had settled and did nothing, so the TV got raw AV1. It now runs again once
+  `load` has returned and the session is playing or paused.
+- **AV1 stays on the phone when the AirPlay receiver took no transcode (AE#1543, reported by @RootBloader).** The source kept the
+  native route, so the TV got raw AV1 and showed nothing, and no signal said so. It moves to the software host now: picture here,
+  sound on the receiver, and `airPlayPictureStaysLocal` is true. The same when no hardware encoder takes the format,
+  and for Dolby Vision 10.0. Live and forward-only AV1 still goes out as it is.
+- **A receiver reported during a seek is no longer forgotten (AE#1545, reported by @RootBloader).**
+  `setAirPlayReceiverShowsVideo(true)` and a route change did nothing while a seek ran. The check now runs when the seek lands.
+- **An AirPlay receiver that takes the picture without AVPlayer reporting it gets an address it can reach (AE#1547, reported by
+  @RootBloader).** The session stayed on `127.0.0.1` and the TV on its spinner. A player that waits a second for an item it already
+  has now counts as handed over, if the host reported a receiver that shows video. Not verified on a device yet.
+- **The loudness tap of an audio-only session plays silence when its source read fails.** It returned without writing, so whatever
+  was in the buffer could go out as sound. Found while chasing a test failure, never heard on a device.
+- **An 8K HEVC film no longer takes the app down on tvOS.** AVPlayer started it, and after a few seconds the system's render
+  server ran out of memory on the full-size frames. HEVC larger than 4096x2304 now plays on the software host on tvOS,
+  decoded by VideoToolbox to fit 3840x2160. MPEG-TS, `hev1` with in-band parameter sets and Dolby Vision Profile 5 stay native.
+  Thanks to @playovahq (PR #1546). See [formats.md](docs/formats.md#8k-hevc-on-tvos).
+- **A source connection that is too slow for the film is replaced (AE#1504, PR #1548 by @RootBloader).** The reader only gave up a connection below
+  0.8 Mbit/s. One that brought 1.9 Mbit/s of a 72.6 Mbit/s remux stayed, and keep-alive handed it to the next 20 ranges, so
+  playback was gone for over three minutes. While reads wait, a connection is now measured against the source's average
+  bitrate, over 20 s and at the end of each range. One that is slower is left behind and the next request opens a new one.
+  That happens once per stall, and again only for a connection at less than a quarter of what the stall has already seen, so a
+  link that is simply slow is not made worse. Live sources and `heldSourceConnection` are left alone. A source with an average
+  below 0.8 Mbit/s, such as an audio file, no longer loses a connection that keeps up with it. See
+  [architecture-native.md](docs/architecture-native.md#source-connections).
+- **The first 1080i picture no longer waits for the GPU deinterlacer to compile (AE#1493, found by @classicjazz).** Since 8.0.0
+  the warm-up ran on a small picture, which leaves out `strict_still` and its Metal pipelines. The first 1080i graph then made
+  them on the decoder thread, 56 ms on an A15 and 66 ms on an A19. The warm-up picture is above SD now.
+- **Hold the software ring reader before evicting unplayed media (PR #1534 by @moofone).** A live source served faster than real time
+  (such as a looping clip delivered at download speed) could evict its own picture from the ring and rewrite the
+  spool without end. While playing once playback has joined (and not in background audio-only mode), the reader now
+  holds when the active cursor nears the ring's effective time window or byte cap, without limiting large DVR rings
+  such as recordings still in progress or paused timeshift recording.
+- **Play live sources whose audio and video clocks start far apart (PR #1533 by @moofone).** Streams stamped minutes apart, or on
+  either side of a 33-bit wrap, now start together instead of rebuffering every second.
 - **Bitstream passthrough goes silent instead of noisy when the output is on the wrong clock (AE#1302, reported by
   FunnyBoy on Discord with a Samsung HW-Q995GF).** The clock was only checked before the start, on a unit of its own.
   Remote IO now watches it while it plays and sends zeros until, and unless, the output runs on the HDMI clock. When Remote
@@ -42,12 +117,19 @@ the public-API contract.
   begin with the same bytes, hold 512 KB or less and arrive within 10 s now count as well.
 - **`playbackPhase` no longer reads `.playing` after a live source could not be reopened (AE#1520, reported by
   @cmcpherson274).** Once the reopens are used up it reads `.stalled(reconnecting: false)` until a source delivers again.
+  While the reader still waits between its tries, a dead channel's repeated answer no longer moves the phase out of
+  `.stalled(reconnecting: true)` for a moment.
 - **HDR10+ is found in two kinds of files it was missed in (AE#1537, reported by @maaaaaaanel).** In one the TrueHD starts
   most of a second before the picture, and the checks at load stopped before they reached a picture. That affected
   `convertsHDR10PlusToDolbyVision`, `preferHDR10PlusOverForcedDolbyVision` and the check of a wrong Dolby Vision record. In
   the other the unused bits after the metadata are not zero, so the file was not recognised as HDR10+ at all.
 - **AirPlay transcoding survives an encoder the system takes away twice in a row (AE#1325).** The replacement can be dead
   too while the system is still resetting. It is now made up to three times instead of once.
+- **The package builds in Release with Xcode 26.6 too (AE#1507, PR #1538 by @jstvn).** 8.0.0 fixed the Debug build. A Release
+  build then stopped at a second place in `PerFrameBenchmark.swift`, where the compiler saw a possible data race.
+- **Ordinary H.264 no longer plays on the CPU because the hardware decoder was busy at load.** The engine asks VideoToolbox for
+  a session before it picks the path, and a refusal sent the title to the software path. 8-bit 4:2:0 up to High,
+  1080p and level 4.2 is not asked any more. See [formats.md](docs/formats.md#high-profiles-without-a-hardware-decoder).
 
 ## [8.0.0] - 2026-12-31
 

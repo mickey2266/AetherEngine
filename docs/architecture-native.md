@@ -75,7 +75,7 @@ With `LoadOptions.transcodesVideoForAirPlayReceiver` on and a video receiver on 
 - **Encoder loss.** The system invalidates the compression session when the app goes to the background (measured on an iPhone 18 Pro Max, iOS 27.2.1) or loses its media services. `VideoTranscoder` builds a new one with the same configuration record and goes on from a keyframe. A replacement can be dead too while the system is still resetting, so it is made up to three times, 0.25 s apart, before the session fails. The invalidation arrives either as the submit's status or only in the frame's handler (macOS 27.2.1 takes every frame with noErr and fails each one there), and both trigger the rebuild.
 - **Bounds.** The stage is pulled by the pump, which parks at the forward window like any producer, so the encoder runs as far ahead of the playhead as a remux does and then idles. At most `VideoTranscoder.maxFramesInFlight` decoded frames wait on the encoder.
 - **What is absent.** The I-frame rendition and the scrub stills read the source's own keyframes, so a transcoded session has neither.
-- **Which codec.** Nothing reports what a receiver decodes. `AirPlayTranscodeDecision` offers HEVC, a watchdog remembers a receiver whose clock never ran on it, and the next decision offers that receiver H.264 (SDR only), then nothing. The watchdog is armed when a load or a rebuild settles on a receiver, paused or playing, and when a session that started on the device goes onto one by an item swap. It counts playback since the last seek or play, so a seek or a pause is never read as a refusal, and it gives no verdict on an item that failed on this side. A rebuild carries the codec on only while the route still applies; one the receiver has refused since goes to the software host instead. A first refusal lapses after ten minutes and a start on a codec takes its refusal away, so a receiver that was only slow is offered the codec again; a second refusal stays for the process.
+- **Which codec.** Nothing reports what a receiver decodes. `AirPlayTranscodeDecision` offers HEVC, a watchdog remembers a receiver whose clock never ran on it, and the next decision offers that receiver H.264 (SDR only), then nothing: the source plays on the software host, with the picture on this device (AE#1543). The watchdog is armed when a load or a rebuild settles on a receiver, paused or playing, and when a session that started on the device goes onto one by an item swap. It counts playback since the last seek or play, so a seek or a pause is never read as a refusal, and it gives no verdict on an item that failed on this side. A rebuild carries the codec on only while the route still applies; one the receiver has refused since goes to the software host instead. A first refusal lapses after ten minutes and a start on a codec takes its refusal away, so a receiver that was only slow is offered the codec again; a second refusal stays for the process.
 
 Not taken for a live or forward-only source, `preferredDecodePath = .software`, the dual-layer, stereo, upscale and picture-processing routes, a Dolby Vision source without a base layer, or a device without a hardware encoder for the format. Interlaced H.264 then keeps the AE#1070 route above.
 
@@ -1102,7 +1102,7 @@ The host contract for all of this is in that api.md section; this page covers th
 
 A loss seen while video is wanted (`kVTInvalidSessionErr` from a decode) is reported by `HardwareVideoDecoder.onSessionLost`. The host rebuilds the session and repositions to the playhead, so the picture comes back on the frame the audio is at. If that happens in the background, or VT refuses the rebuild, the recovery waits for the next foreground return.
 
-**Scope.** The combined VOD loop, and live-without-DVR, which shares it. The DVR feeder loop is unchanged. Test it headless with `aetherctl bgaudio` (see [cli.md](cli.md)).
+**Scope.** The combined VOD loop, and live-without-DVR, which shares it. The DVR feeder loop is unchanged; `backgroundAudioOnly` also disables the live ring reader's headroom hold so the video gate does not stall audio when the display layer stops draining (see [architecture-software.md](architecture-software.md#live-audio-look-ahead-and-edge-rebuffer)). Test it headless with `aetherctl bgaudio` (see [cli.md](cli.md)).
 
 ### Paused-background grace window (iOS)
 
@@ -1181,7 +1181,7 @@ The engine publishes the system Now-Playing card and answers the remote commands
 
 ## Source connections
 
-`AVIOReader` (`Demuxer/`) reads the engine's HTTP sources. Seven mechanisms change how it treats an origin (the server a source comes from). The host contracts are in api.md.
+`AVIOReader` (`Demuxer/`) reads the engine's HTTP sources. These mechanisms change how it treats an origin (the server a source comes from). The host contracts are in api.md.
 
 - **One request budget per origin.** `OriginRequestBudget` counts requests, not TCP connections, across every path a reader fetches on: the pump's ranges, detour blocks (out-of-order reads, for example an index at the end of the file), size probes and the side readers.
 
@@ -1189,6 +1189,30 @@ The engine publishes the system Now-Playing card and answers the remote commands
 - **Held source connection** ([`heldSourceConnection`](api.md#heldsourceconnection), AE#377). The default reader ends its connection once its read-ahead window is full, and sends a new request every 8 to 16 MB the player consumes.
 
   Some origins punish repeated requests. Against those, `HeldSourceConnection` asks once and pulls over a `URLSessionStreamTask`, with the engine's own HTTP/1.1 framing. On the HLS VOD ingest the same option uses one persistent HTTP/1.1 connection per origin (see [HLS ingest](#hls-ingest-into-the-loopback)).
+- **Slow connections** (AE#1504). A connection can be far too slow for the film while the next one is fine. HTTP keep-alive would hand it from one range to the next, so the reader leaves it behind.
+
+  | While reads wait | What ends the connection | How often |
+  | --- | --- | --- |
+  | Any on-demand source | Less than 2 MiB in 20 s (about 0.8 Mbit/s), or less than the source's average bitrate if that is lower | Every time |
+  | The average bitrate is known | Less than that average over 20 s from its first byte, or over a range | Once per stall |
+
+  A stall starts when a read has to wait. It ends when the window holds a second of playback again (8 MB at most), or when a producer restart moves playback to another position. So a link that is simply slow pays for one extra connection per stall.
+
+  Within the same stall, a further connection is only left behind when it brings less than a quarter of the best rate since the last replacement. That is a second bad connection, not an uneven link.
+
+  The 20 s stretches follow each other. A connection that turns slow in the middle of one can take up to 40 s to be judged.
+
+  A range is measured without its first second, in which a distant connection is still getting up to speed, and only when at least another second follows.
+
+  The next request runs on a new `URLSession`, because `URLSession.flush` does not force a new connection ([measured](measurements.md#what-replaces-a-slow-source-connection)). Only the playback reader is measured against the average, and not in these cases:
+
+  - On a held connection, whose origin may refuse the next request.
+  - While the origin is refusing requests (429, 503).
+  - On an origin known to take one request at a time.
+
+  A connection that brings nothing at all for 20 s is ended too, and the next request then also runs on a new session. Over HTTP/2 it would otherwise go out on the same dead connection. A live source, an origin that is refusing requests and one that takes one request at a time stay on their session.
+
+  A live source arrives at its own bitrate, so neither rule in the table applies to it. A Matroska file whose declared duration may be its end timestamp (AE#1236) counts as one with an unknown average.
 - **Sequential origins** ([`sequentialOrigin`](api.md#sequentialorigin), AE#693, AE#958). An origin that ignores `Range`, or answers ranges it does not honour, is read as one long unranged GET. The session plays front to back, and seeks land only inside the resident span that reaches the producer's frontier.
 - **An archive that starts mid-GOP** (AE#958). When the probe found no H.264 SPS/PPS (the parameter sets a decoder needs first), the session starts at the first keyframe that carries them, on demand as on live. Without them in the init segment, AVPlayer refuses the item with `-19601`.
 
@@ -1236,6 +1260,7 @@ These apply to the software host too: it reads through the same `AVIOReader`.
 - The listed end is the end of the range the item reports as seekable plus its `recommendedTimeOffsetFromLive`, because AVPlayer keeps that range a hold-back short of the playlist (6 s with 2 s segments) and still plays and lands seeks in between. The bound is never below the playhead, which can catch up with the last refresh.
 - The engine's `duration` stays 0 for a playlist opened while it still grew, even after `EXT-X-ENDLIST`, because the host reads it once, at `readyToPlay`. So `duration` reads `origin + stream` only for a load that found the playlist finished.
 - The item itself does get a finite duration after `EXT-X-ENDLIST`, and its seekable range then reaches the real end (measured on macOS, PR #1475). `recommendedTimeOffsetFromLive` still reads 6 s there, so the hold-back counts only while the item has no duration.
+- On tvOS that range can instead collapse onto the end when the `EXT-X-ENDLIST` arrives during playback (`seekable=[64.33-64.33]` with everything loaded, tvOS 26.6.1, PR #1540). AVPlayer then refuses a seek to exactly 0 and lands every later one. `NativeAVPlayerHost.startWasRefused` recognises that, the seek is asked again once at 0.05 s in the same generation, and `canSeek` stays true.
 - `HLSOriginRelay.stop()` sets a flag under the lock its fetches create tasks under, so a request still in flight when the relay stops fails with a 502 instead of creating a task on the invalidated session, which raises an uncaught exception.
 
 ## Shared outputs and the display switch

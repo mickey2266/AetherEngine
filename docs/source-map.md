@@ -417,7 +417,8 @@ Notes:
 | File | What it does |
 | --- | --- |
 | `AetherEngine+FrameExtractor.swift` | `makeFrameExtractor()` convenience for the currently loaded source (URL or custom reader, on the selected disc title), and `ExtractorYieldState`, the starvation gate every playback path arms (Sodalite#118). |
-| `DolbyVisionStillConverter.swift` | `DolbyVisionStillReshaping` trait. Applies the RPU-carried DV colour transform to a DV P5 / P10.0 base-layer frame (IPT-PQ-C2, not YCbCr), so scrub stills lose the green and magenta cast (#103). |
+| `DolbyVisionStillConverter.swift` | `DolbyVisionStillReshaping` trait. Applies the RPU-carried DV colour transform to a DV P5 / P10.0 base-layer frame (IPT-PQ-C2, not YCbCr), so scrub stills lose the green and magenta cast (#103). Gives an sRGB image or, for a capture, a 10-bit BT.2020 PQ buffer. |
+| `DecodedStillBuffer.swift` | The `CVPixelBuffer` of a decoded capture: the frame at source size with its depth, colour tags, aspect and HDR10 metadata (AetherPlayer#22). |
 | `FrameExtractor.swift` | Off-playback still extraction actor: serial decode queue, cancel-supersede, idle-close. `StillOutcome` / `StillSource` tell a yielded still from a failed one. |
 | `FrameDecodeContext.swift` | Isolated FFmpeg demux + decode + sws_scale → `CGImage` (thumbnail / preview / snapshot). |
 | `FrameCache.swift` | Bounded LRU: stores isolated per mode, thumbnails bucketed by second. |
@@ -525,6 +526,7 @@ On-demand MPEG-DASH (AE#859): one static Period, each representation a single `S
 | `LiveAudioPresence.swift` | Which audio streams a software live session has read, program by program, and which one belongs at a place on the timeline. |
 | `SoftwareLiveJoinPolicy.swift` | Where a software live session starts playing once the connect burst has landed, and the holdback behind the edge. |
 | `LiveBurstCadenceMeter.swift` | How a raw live source on the software ring reader really delivers: the wall-clock gaps between moments its newest media moved forward. The longest recent gap of 2 s or more is the delivery unit the holdback is sized from. |
+| `LiveReadPacer.swift` | Holds the software ring reader before advancing would evict unplayed media ahead of the active playback cursor (time window or byte cap), without capping large DVR rings. |
 | `LiveSourceCadenceMemory.swift` | The burst rhythm each live origin (scheme, host, port) showed, kept for the process, so the next software join on that origin starts at the right depth without waiting to find out. |
 | `DirectLiveAudioReadAhead.swift` | Software live without a DVR feeder: a forward-only read-ahead on the one existing source connection. |
 | `LiveAlternateFolds.swift` | Finds a timestamp jump in each audio track that is not playing (the DVR reader's stored tracks, the backlog of the loop without a ring), so its kept packets stay on the session's timeline. |
@@ -548,7 +550,7 @@ On-demand MPEG-DASH (AE#859): one static Period, each representation a single `S
 | `HLSLocalServer.swift` | Native path: local HTTP server for playlist and segments (all interfaces for AirPlay, every path behind a per-session token, loopback URLs handed to the local player). See note. |
 | `URLRequest+ContentSniffing.swift` | `URLRequest(engineURL:)`, the one way the engine builds an origin request. It turns off CFNetwork's content sniffing, which otherwise holds back a `text/plain` or untyped response, refusals included, until 512 body bytes or the end of the connection (AE#986). |
 | `EngineTLS.swift` | Host trust policy (`serverTrustEvaluator`) and redirect filtering for engine sessions. `EngineTLS.TaskDelegate` shares trust, redirect and diagnostic handling across requests. `OneShotOutcomeHandoff` delivers a result exactly once even when the request finishes before its handler is installed. |
-| `EngineNetwork.swift` | AE#1196: public host proxy list (`proxyConfigurations`) put on every engine session, which hosts it covers, which URLs are kept from AVPlayer (`keepsFromAVPlayer`), and the holder that rebuilds a process-wide session when a setting changes. AE#1352: the `networkServiceType` put on the same sessions. |
+| `EngineNetwork.swift` | AE#1196: public host proxy list (`proxyConfigurations`) put on every engine session, which hosts it covers, which URLs are kept from AVPlayer (`keepsFromAVPlayer`), and the holder that rebuilds a process-wide session when a setting changes. AE#1352: the `networkServiceType` put on the same sessions. AE#1504: `renew` gives one reader a new session on the same route, which is how it leaves a slow connection. |
 | `HLSOriginRelay.swift` | AE#495: fetches a remote HLS origin for AVPlayer through the local server, so the host's TLS policy applies. |
 | `TransportSecurityFailure.swift` | AE#495: tells a refused TLS handshake apart from an unreadable source. |
 

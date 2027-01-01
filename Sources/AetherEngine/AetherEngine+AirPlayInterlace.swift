@@ -66,18 +66,96 @@ extension AetherEngine {
         softwareOnlyForUpscale && backend == .software && codecID != AV_CODEC_ID_AV1 ? answer : nil
     }
 
+    /// The recheck at the end of a load. A paused mount is still `.loading` there until its item is
+    /// ready, and a rebuild is still marked as running, so the recheck would do nothing: it is owed
+    /// then, and runs once the session has settled (AE#1542). A seek the host made meanwhile lands first,
+    /// since the reload would end it and could lose its target. A receiver the host reports, or a route that
+    /// changes, during a seek is owed the same way (AE#1545).
+    ///
+    /// A load passes through `.paused` or `.playing` before it returns. A reload there would end the host's own
+    /// `load()` with a `CancellationError`, so the recheck waits for its exit (`endLoadInFlight`).
+    func recheckAirPlayRouteWhenSettled() {
+        airPlayRouteRecheckOwed = true
+        settleOwedAirPlayRouteRecheck()
+    }
+
+    func settleOwedAirPlayRouteRecheck() {
+        guard airPlayRouteRecheckOwed, !isSeeking, sessionSettledForAirPlayRecheck else { return }
+        airPlayRouteRecheckOwed = false
+        recheckInterlaceRouteForAirPlayReceiver()
+    }
+
+    /// AE#1547: a receiver took the video and the player's external-playback flag never came. Seen four
+    /// times on iOS after a relaunch of the app, mostly while the receiver still held a stuck title, once
+    /// after one that had played and stopped normally. The session stayed on 127.0.0.1, which the receiver cannot reach. What shows it is a player that waits
+    /// with "no item" while it has a ready one. That also happens for a moment at an item change, so it has
+    /// to last `unreportedReceiverConfirmSeconds`. Only with a receiver the host says shows video: a HomePod
+    /// needs no other address.
+    nonisolated static func receiverTookPictureUnreported(
+        waitsForNoItem: Bool, itemIsReady: Bool, airPlayActive: Bool, videoReceiverHoldsRoute: Bool
+    ) -> Bool {
+        waitsForNoItem && itemIsReady && !airPlayActive && videoReceiverHoldsRoute
+    }
+
+    nonisolated static let unreportedReceiverConfirmSeconds: Double = 1
+
+    /// Asked when the player's wait changes, the item becomes ready, the host reports the receiver or the
+    /// route moves: any of them can come last.
+    func watchForUnreportedReceiver() {
+        #if os(iOS)
+        guard playbackBackend == .native, videoRoute == .loopback, let host = nativeHost else { return }
+        let tookPicture: @MainActor (AetherEngine, NativeAVPlayerHost) -> Bool = { engine, host in
+            AetherEngine.receiverTookPictureUnreported(
+                waitsForNoItem: host.avPlayer.reasonForWaitingToPlay == .noItemToPlay,
+                itemIsReady: host.avPlayer.currentItem?.status == .readyToPlay,
+                airPlayActive: engine.airPlayActive,
+                videoReceiverHoldsRoute: AetherEngine.airPlayVideoReceiverHoldsRoute(
+                    wirelessAirPlayRoute: AetherEngine.isWirelessAirPlayRoute(),
+                    receiverShowsVideo: engine.airPlayReceiverShowsVideo))
+        }
+        guard tookPicture(self, host) else { return }
+        let generation = loadGeneration
+        unreportedReceiverWatch?.cancel()
+        unreportedReceiverWatch = Task { @MainActor [weak self, weak host] in
+            try? await Task.sleep(nanoseconds: UInt64(AetherEngine.unreportedReceiverConfirmSeconds * 1e9))
+            guard !Task.isCancelled, let self, let host, self.nativeHost === host,
+                  self.loadGeneration == generation, tookPicture(self, host) else { return }
+            EngineLog.emit("[AirPlay] AE#1547 the player waits without an item while it has one: the receiver took "
+                           + "the picture and external playback was not reported", category: .engine)
+            self.airPlayReceiverWasUnreported = true
+            self.handleExternalPlaybackChange(active: true)
+        }
+        #endif
+    }
+
+    /// The end of such a handover. The player never reported its start, so no edge reports its end either.
+    func settleUnreportedReceiverLeaving() {
+        #if os(iOS)
+        guard airPlayReceiverWasUnreported, !Self.isWirelessAirPlayRoute(),
+              nativeHost?.avPlayer.isExternalPlaybackActive != true else { return }
+        airPlayReceiverWasUnreported = false
+        handleExternalPlaybackChange(active: false)
+        #endif
+    }
+
+    private var sessionSettledForAirPlayRecheck: Bool {
+        switch state {
+        case .playing, .paused: !sessionPreservingReloadInFlight && !loadInFlight
+        default: false
+        }
+    }
+
     func recheckInterlaceRouteForAirPlayReceiver() {
+        #if DEBUG
+        airPlayRouteRecheckForTesting?()
+        #endif
         #if os(iOS)
         let receiverNow = Self.airPlayVideoReceiverHoldsRoute(
             wirelessAirPlayRoute: Self.isWirelessAirPlayRoute(),
             receiverShowsVideo: airPlayReceiverShowsVideo)
-        let settled: Bool = switch state {
-        case .playing, .paused: !sessionPreservingReloadInFlight
-        default: false
-        }
         guard Self.interlaceRouteNeedsReload(
             receiverAtLoad: airPlayRouteReceiverAtLoad, receiverNow: receiverNow,
-            sessionSettled: settled, reopensAtPosition: interlaceRouteReopensAtPosition) else { return }
+            sessionSettled: sessionSettledForAirPlayRecheck, reopensAtPosition: interlaceRouteReopensAtPosition) else { return }
         // Written now so a burst of route notifications reloads once.
         let interlaceBefore = interlaceRouteReceiverAtLoad
         let transcodeBefore = transcodeRouteReceiverAtLoad

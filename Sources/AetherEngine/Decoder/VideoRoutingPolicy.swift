@@ -15,6 +15,32 @@ enum VideoRoutingPolicy {
         dvProfile == 5 || dvProfile == 20
     }
 
+    /// The largest picture this platform is handed at its full size, in luma samples. On tvOS, AVPlayer keeps
+    /// a queue of full-size frames for the compositor, and a 10-bit 7680x4320 frame is about 100 MB: on an
+    /// Apple TV 4K (1st generation, tvOS 26.6.1) VideoToolbox accepts the format and playback starts, then
+    /// the system's render server passes its 2112 MB limit within seconds and takes the app with it.
+    static let largestFullSizePicture = 4096 * 2304
+
+    /// True when a picture has to be made smaller while it is decoded, which only the software host can ask for.
+    static func decodesBelowItsSize(width: Int, height: Int, isTelevision: Bool) -> Bool {
+        isTelevision && width > 0 && height > 0 && width * height > largestFullSizePicture
+    }
+
+    /// The size a too large picture is decoded to: inside 3840x2160, its aspect kept,
+    /// even on both sides for 4:2:0. Nil when the picture is taken at its own size.
+    static func reducedDecodeSize(width: Int, height: Int, isTelevision: Bool) -> (width: Int, height: Int)? {
+        guard decodesBelowItsSize(width: width, height: height, isTelevision: isTelevision) else { return nil }
+        let scale = min(3840.0 / Double(width), 2160.0 / Double(height))
+        func even(_ side: Int) -> Int { max(2, Int((Double(side) * scale / 2).rounded(.down)) * 2) }
+        return (even(width), even(height))
+    }
+
+    #if os(tvOS)
+    static let isTelevision = true
+    #else
+    static let isTelevision = false
+    #endif
+
     /// Field orders that indicate interlaced content warranting software deinterlacing.
     static let interlacedFieldOrders: Set<AVFieldOrder> = [
         AV_FIELD_TT, AV_FIELD_BB, AV_FIELD_TB, AV_FIELD_BT
@@ -222,9 +248,15 @@ enum VideoRoutingPolicy {
         nativeRenders444H264: Bool = VideoRoutingPolicy.nativeRenders444H264,
         eightBitPQ: Bool = false,
         nativeRendersEightBitPQ: Bool = VideoRoutingPolicy.nativeRendersEightBitPQ,
+        h264Level: Int32 = AV_LEVEL_UNKNOWN,
+        width: Int32 = 0,
+        height: Int32 = 0,
         canHardwareDecode: () -> Bool
     ) -> Bool {
         switch codecID {
+        case AV_CODEC_ID_H264 where everyDeviceDecodesH264(
+            profile: h264Profile, level: h264Level, pixelFormat: pixelFormat, width: width, height: height):
+            return false
         case AV_CODEC_ID_HEVC where hevcDolbyVisionHasIPTBase(dvProfile):
             return false
         case AV_CODEC_ID_HEVC where !nativeRendersEightBitPQ && eightBitPQ:
@@ -238,6 +270,25 @@ enum VideoRoutingPolicy {
         default:
             return false
         }
+    }
+
+    /// 8-bit 4:2:0 H.264 up to High, 1080p and level 4.2 (1080p60), which every device the engine runs on
+    /// decodes in hardware. A refused session then means that the decoder is busy or not answering, and it
+    /// would put the whole title on the CPU. Load tests on a slow CI Mac went to software that way
+    /// (2026-12-31). Anything above asks the probe, since the oldest devices stop there. So does everything on
+    /// a Simulator, which has no hardware decoder.
+    static func everyDeviceDecodesH264(
+        profile: Int32, level: Int32, pixelFormat: Int32, width: Int32, height: Int32
+    ) -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        // Baseline, Main and High. The bit above them is the constrained flag (578).
+        guard [66, 77, 100].contains(profile & ~0x200), (1...42).contains(level),
+              pixelFormat == AV_PIX_FMT_YUV420P.rawValue || pixelFormat == AV_PIX_FMT_YUVJ420P.rawValue,
+              width > 0, height > 0 else { return false }
+        return max(width, height) <= 1920 && min(width, height) <= 1088
+        #endif
     }
 
     /// Whether the native path puts H.264 High 4:2:2 / High 4:4:4 on screen in time. Measured false on an
@@ -488,6 +539,24 @@ enum VideoRoutingPolicy {
             return vuiDeclaresYCbCrHDRBase(colorTransfer: colorTransfer, colorMatrix: colorMatrix)
         default:
             return false
+        }
+    }
+
+    /// The transfer of the base layer an HEVC source is played as when no Apple decoder takes its Dolby
+    /// Vision profile, or nil when the profile has a route or the record names no compatible base layer.
+    /// The record decides (1 HDR10, 4 HLG), since the VUI of such a file may say less; for 2 (SDR) the VUI
+    /// stands. The format the load reports, the display request and the served route all read this, so
+    /// nothing asks the display for a Dolby Vision the route does not serve.
+    static func unroutedDolbyVisionBaseTransfer(
+        codecID: AVCodecID, dvProfile: Int, dvBlCompatID: Int, baseLayerPresent: Bool,
+        declared: AVColorTransferCharacteristic
+    ) -> AVColorTransferCharacteristic? {
+        guard codecID == AV_CODEC_ID_HEVC, ![5, 7, 8, 20].contains(dvProfile), baseLayerPresent else { return nil }
+        switch dvBlCompatID {
+        case 1: return AVCOL_TRC_SMPTE2084
+        case 2: return declared
+        case 4: return AVCOL_TRC_ARIB_STD_B67
+        default: return nil
         }
     }
 

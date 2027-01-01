@@ -4,9 +4,8 @@ import Foundation
 // decodes, so the route offers HEVC first and watches the clock: a receiver that takes the playlist and
 // its segments and still shows nothing in `airPlayTranscodeStartSeconds` has refused the codec. That is
 // remembered for the receiver (`AirPlayTranscodeDecision.RefusalBook`: a first refusal lapses, a start
-// takes it away) and the route is decided again: H.264 for an SDR source, and below that the route
-// the routing chose without a transcode, where the host tells the viewer the picture stays on the
-// device.
+// takes it away) and the route is decided again: H.264 for an SDR source, and below that the software
+// host, where the host tells the viewer the picture stays on the device.
 extension AetherEngine {
 
     /// How long a receiver has to start a transcode session. The playlist ladder (#227) runs inside
@@ -51,7 +50,7 @@ extension AetherEngine {
                 // A paused session gives no verdict, for the reason the playlist watchdog gives, but the
                 // watch waits for play instead of ending: a session that mounted paused (autoplay off, a
                 // rebuild that resumes paused) is judged from its first play (AE#1217 review).
-                guard host.transportIntentIsPlaying else {
+                guard self.airPlayStartWatchMayJudge(host: host) else {
                     watch = AirPlayTranscodeDecision.StartWatch(position: self.currentTime, at: Self.monotonicSeconds())
                     continue
                 }

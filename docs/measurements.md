@@ -706,6 +706,7 @@ Current rule: [architecture-software.md › Deinterlace timing log](architecture
 - The table predates FFmpegBuild 4.0.1 (AE#1193), whose `bwdif_videotoolbox` reads integer texture views and runs one lane for luma. Run through the FFmpeg CLI on an M1, that took 1080i NV12 at field rate from about 6.1 to 3.7 ms per input frame, with the same frames. FFmpegBuild 4.2.2 (AE#1193 round two) runs two luma samples per thread and cut the GPU time per 1080i NV12 field from 0.189 to 0.131 ms on an M1 Max; through the FFmpeg CLI on an M1, upload and download included, 1080i NV12 got 22% faster. The `pull` column above has not been measured again.
 - tvOS accepts the half-width luma views that FFmpegBuild 4.2.2 reads through. The reporter of AE#1193 [ran a 1080i MPEG-2 channel](https://github.com/superuser404notfound/AetherEngine/issues/1193) for about three minutes on 2026-12-21 (Apple TV 4K with A15, tvOS 27.3, AetherEngine 7.85.0): the GPU filter stayed on to the end, with no graph error and no dropped frame.
 - That run does not show whether 4.2.2 is faster on an Apple TV. `pull` had a median of 12.42 ms per input frame and the decoder thread was held for 15.59 ms, against 11.10 ms (one window) and 14.4 ms (median) on the same box with AetherEngine 7.83.1, [measured for AE#1230](https://github.com/superuser404notfound/AetherEngine/issues/1230). The upscaler had changed from Lanczos to EWA Lanczos in between, and `pull` includes the wait for the GPU they share. A clean comparison needs the upscaler off on both builds.
+- AetherEngine 8.0.0 is faster there (FFmpegBuild 4.5.0, one GPU wait per frame). The same reporter [measured two live 1080i channels](https://github.com/superuser404notfound/AetherEngine/issues/1493) on 2026-12-31 (tvOS 27.3, upscaler on EWA Lanczos, medians of four windows per box, in ms per input frame). On the A15 `pull` was 8.22 and the decoder thread was held for 12.09, against 12.42 and 15.59 with 7.85.0. The EWA stage got lighter in 8.0.0 too, so part of the gain may come from there. On an A19 it was 5.62 and 8.37.
 
 ### Segment cutting by decode time
 
@@ -1328,6 +1329,15 @@ Current rule: [api.md › ewaLanczos](api.md#ewalanczos).
 - **Exact.** Both planes hash the same as 14cde3c5 in 32,256 outputs: 28 geometries, every filter, anti-ringing and sigmoid, 8 and 10-bit, video and full range, cropped regions, at the device's threadgroup memory and at 16 KB. `EWAUpscalerTests` compares wide and single reads.
 - **Two ratios keep single reads:** 4x, and 4/3 with `ewa_lanczos4sharpest`. There the other fill changed how the compiler groups some weights, which moved some samples by a code.
 - Not timed on an Apple TV.
+
+### EWA Lanczos on an A10X
+
+Read from a user's log on 2027-01-01: Apple TV 4K 1st gen (A10X), tvOS 26.6.1, AetherEngine 8.0.0, 1080p to 4K in `ewa_lanczos`. **The kernel hangs the GPU there, so GPUs older than A11 run the separable Lanczos-3.**
+
+- Three starts of two films, and each one stood still for about 5.5 s at a time. On the third, the stage switched itself off after three frames with `MTLCommandBufferErrorDomain` code 1, "victim of GPU error/recovery".
+- Three frames did get through on that start, with a mean of 8.1 ms on the GPU. So it is a hang, not a kernel that is too slow.
+- The same box ran line art from 1080p to 4K at 27 to 36 ms per frame on the GPU and the separable Lanczos from 576p to 4K at about 8 ms, without a failure.
+- Not known: what in the kernel hangs the GPU, whether A8 does the same, and how long the separable Lanczos takes from 1080p on an A10X. The budget check covers the last one.
 
 ### Which scaler below 1080p (AE#1229)
 
@@ -2090,6 +2100,46 @@ Two more readings from the same listener, taken on 2026-12-04 before the request
 
 - A stream task (`streamTask(withHostName:port:)`, a hand-written HTTP/1.1 exchange) arrives as the same `CONNECT`, so `HeldSourceConnection` and `PersistentHTTP1Transport` need no case of their own.
 - With the proxy's port closed and `allowFailover` left at its default (false), the request fails with `NSURLErrorCannotConnectToHost` and nothing reaches the origin.
+
+### What replaces a slow source connection
+
+Measured 2026-12-31 on macOS 27.3.1 for AE#1504. It decided that the reader moves to a new `URLSession` to get off a slow connection; the current rule is [Source connections](architecture-native.md#source-connections).
+
+**`URLSession.flush` keeps the connection.** Its documentation says later requests use a new one. Two requests one after the other, a `flush` that was waited for, then a third request, with the local port read from the task metrics:
+
+| Protocol | Third request |
+| --- | --- |
+| HTTP/1.1, loopback server | Same connection, 3 of 3 runs |
+| HTTP/2, public server | Same connection, 3 of 3 runs |
+
+**Playback with one slow connection.** `aetherctl play` (debug build) on a 130 s 1080p HEVC MP4 at 72.7 Mbit/s without audio, 90 s per run, one run per cell. A loopback HTTP/1.1 server with keep-alive gives every connection 18 MB/s. The connection that carries the first 32 MB range after 15 s is slow from then on.
+
+| Slow connection | Before | With the rule |
+| --- | --- | --- |
+| 0.24 MB/s, as in the report | Stalled after 31 s, for the rest of the run | Ended after 20.1 s at 1.9 Mbit/s. Stalled after 31 s, playing again about 4 s later |
+| 4 MB/s, a range every 8.4 s | Four stalls, every range on the same connection | No stall. Left behind after one range |
+
+The first row still stalls because this clip had 16 s in hand and the verdict takes 20 s.
+
+**Playback on a link that is simply slow.** Same clip and server, but every range from 268 MB on arrives at 4 MB/s, whichever connection carries it. A replacement cannot help here. One run each:
+
+| | Before | With the rule |
+| --- | --- | --- |
+| Stalls in 90 s | 4 | 4 |
+| Film position after 90 s | 60.87 s | 60.87 s |
+| Connections opened | 2 | 3 |
+
+Loopback has no round trip and no TLS, so the extra connection cannot cost anything in this table. The next one has both.
+
+**The same on a real CDN.** `aetherctl play --socks5` on two 4K H.264 films from NASA's public video library (CloudFront over HTTPS, HTTP/2 according to the task metrics). A SOCKS5 relay on loopback slows single connections or all of them. Before and after ran side by side, 70 to 75 s, one run each:
+
+| Case | Before | With the rule |
+| --- | --- | --- |
+| 42 Mbit/s film, its connection drops to 0.24 MB/s after 15 s | Stalled after 47 s, for the rest of the run | No stall. Left behind 20 s later |
+| 42 Mbit/s film, every connection held to 4 MB/s | Three stalls, film at 54.3 s after 70 s | The same three stalls, film at 54.3 s, one connection more |
+| 74 Mbit/s film, nothing slowed | No stall | No stall, nothing left behind |
+
+Not measured: an iPhone or Apple TV, and a CDN that limits connections.
 
 ### API history notes
 

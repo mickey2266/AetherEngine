@@ -775,7 +775,8 @@ public struct LoadOptions: Sendable, Equatable {
     /// SD and every other ratio keep the separable stage, where EWA costs 10 to 15 times as much. nil (the
     /// default) keeps the separable Lanczos-3. A
     /// line-art stage that falls back to Lanczos takes the separable one, since it fell back for cost. EWA
-    /// that overruns the frame budget falls back to the separable Lanczos-3 for the session. Ignored while
+    /// that overruns the frame budget falls back to the separable Lanczos-3 for the session. GPUs older than
+    /// A11 (Apple TV 4K 1st gen) always take the separable one: EWA hangs the GPU there. Ignored while
     /// no Lanczos plan runs. A tuning field like `upscalesLowResolutionVideo`.
     public var ewaLanczos: EWALanczosSettings?
 
@@ -2386,7 +2387,7 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// FFmpeg AVStream index.
     public let id: Int
     public let name: String
-    /// Lower-case libavcodec name (e.g. "aac", "ac3", "subrip").
+    /// Lower-case name of the libavcodec decoder ("aac", "ac3", "srt", "pgssub"), or of the codec where no decoder is built ("eia_608").
     public let codec: String
     public let language: String?
     /// 2=stereo, 6=5.1, 8=7.1. 0 for non-audio.

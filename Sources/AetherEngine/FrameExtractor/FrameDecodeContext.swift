@@ -86,6 +86,8 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// switches tone mapping on from the container while zscale reads the frame and finds no path to
     /// linear (`code 3074`), and the still falls back to an untone-mapped conversion.
     private var containerColor = ColorDescription.unspecified
+    /// The HDR10 static metadata declared before the first frame, for a capture's buffer.
+    private var containerHDR10 = HDR10StaticMetadataSEI.Values.none
 
     private(set) var isHDR = false
     /// True for Dolby Vision Profile 5 / Profile 10.0 (no base layer): the decoded planes are
@@ -383,6 +385,7 @@ final class FrameDecodeContext: @unchecked Sendable {
             streamSAR = declared
         }
         containerColor = ColorDescription(codecpar: codecpar)
+        containerHDR10 = HDR10StaticMetadataSEI.declared(by: codecpar).values
         isHDR = Self.isHDRTransfer(codecpar.pointee.color_trc)
         isDolbyVisionNoBaseLayer = Self.isDVNoBaseLayer(codecpar: codecpar)
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
@@ -532,6 +535,9 @@ final class FrameDecodeContext: @unchecked Sendable {
     ///
     /// A resident decode always stops at the 750 ms / 900 packet bound; `bounded` applies the same
     /// bound to a decode of any other kind.
+    ///
+    /// `reportBuffer` gets the decoded frame at source size in its own depth and colour, just before its
+    /// image is made (`DecodedStillBuffer`).
     func decodeFrame(
         at seconds: Double,
         mode: FrameMode,
@@ -543,6 +549,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         reportResidentTime: ((Double, Bool) -> Void)? = nil,
         residentDeadline: ContinuousClock.Instant? = nil,
         reportDecodedTime: ((Double?) -> Void)? = nil,
+        reportBuffer: ((CVPixelBuffer) -> Void)? = nil,
         bounded: Bool = false
     ) -> CGImage? {
         guard isOpen, let ctx = codecContext, let demuxer else { return nil }
@@ -633,6 +640,9 @@ final class FrameDecodeContext: @unchecked Sendable {
         }
         let deadline = residentDeadline ?? ContinuousClock.now.advanced(by: residentBudget)
         var packetCount = 0
+        // FFmpeg puts the static metadata on the frames whose access unit carried it, mostly the keyframe
+        // this decode starts from, so a capture between keyframes takes the last it saw.
+        var hdr10 = containerHDR10
 
         var frame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
         guard frame != nil else { return nil }
@@ -682,6 +692,13 @@ final class FrameDecodeContext: @unchecked Sendable {
             let width = mode.usesTargetWidth
                 ? targetWidth
                 : Self.clampedWidth(frame: f, sar: sar, maxSize: maxSize)
+            // After the transfer, so a VideoToolbox frame comes through the same path.
+            if let reportBuffer, let buffer = DecodedStillBuffer.buffer(
+                from: f, sar: sar, isDolbyVisionNoBaseLayer: isDolbyVisionNoBaseLayer, hdr10: hdr10) {
+                reportBuffer(buffer)
+                // A reshaped frame took its time, and the image takes it again.
+                if isCancelled() { return nil }
+            }
             #if DolbyVisionStillReshaping
             if isDolbyVisionNoBaseLayer {
                 if let img = DolbyVisionStillConverter.makeImage(frame: f, targetWidth: width, sar: sar) {
@@ -778,6 +795,9 @@ final class FrameDecodeContext: @unchecked Sendable {
                 // AE#499: before the DV, tone-map and sws branches below read it, and before the
                 // hardware transfer copies its props onto the software frame.
                 ColorDescription.backfill(frame: f, container: containerColor)
+                if reportBuffer != nil {
+                    hdr10 = HDR10StaticMetadataSEI.fromFrameSideData(f).filling(from: hdr10)
+                }
 
                 // Skip frames before targetPTS for frame-accuracy. No-PTS frames
                 // (AV_NOPTS_VALUE == Int64.min) are accepted, so PTS-less streams
@@ -809,6 +829,7 @@ final class FrameDecodeContext: @unchecked Sendable {
                         reportResidentTime: reportResidentTime,
                         residentDeadline: deadline,
                         reportDecodedTime: reportDecodedTime,
+                        reportBuffer: reportBuffer,
                         bounded: bounded)
                 }
                 if let residentTarget {

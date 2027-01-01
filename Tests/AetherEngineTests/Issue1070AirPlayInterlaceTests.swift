@@ -107,6 +107,98 @@ struct Issue1070AirPlayInterlaceTests {
         #expect(engine.airPlayRouteReceiverAtLoad == nil)
     }
 
+    @Test("AE#1545: a receiver reported during a seek is rechecked when the seek lands")
+    @MainActor
+    func receiverReportedDuringASeek() throws {
+        let engine = try AetherEngine()
+        var rechecks = 0
+        engine.airPlayRouteRecheckForTesting = { rechecks += 1 }
+        engine.state = .seeking
+        engine.setAirPlayReceiverShowsVideo(true)
+        #expect(rechecks == 0)
+        engine.state = .playing
+        #expect(rechecks == 1)
+    }
+
+    @Test("AE#1547: a ready item the player says it does not have means the receiver took the picture")
+    func unreportedReceiver() {
+        func took(noItem: Bool = true, ready: Bool = true, active: Bool = false, receiver: Bool = true) -> Bool {
+            AetherEngine.receiverTookPictureUnreported(waitsForNoItem: noItem, itemIsReady: ready,
+                                                       airPlayActive: active, videoReceiverHoldsRoute: receiver)
+        }
+        #expect(took())
+        #expect(!took(noItem: false))
+        #expect(!took(ready: false))
+        #expect(!took(active: true), "already on the receiver's address")
+        #expect(!took(receiver: false), "a HomePod, or a host that reports nothing")
+    }
+
+    /// AE#1542: `load` returned at `.loading` for a paused mount, its recheck did nothing there, and the
+    /// receiver kept the raw AV1 until the host toggled its answer.
+    @Test("a load that ends before its session settles rechecks the receiver once it does")
+    @MainActor func owedRecheckRunsWhenTheSessionSettles() {
+        let engine = AetherEngine()
+        defer { engine.stop() }
+        var rechecks = 0
+        engine.airPlayRouteRecheckForTesting = { rechecks += 1 }
+        engine.state = .loading
+        engine.recheckAirPlayRouteWhenSettled()
+        #expect(rechecks == 0)
+        engine.state = .paused
+        #expect(rechecks == 1)
+        engine.state = .playing
+        #expect(rechecks == 1, "owed once")
+        // Autoplay: settled already at the end of the load.
+        engine.recheckAirPlayRouteWhenSettled()
+        #expect(rechecks == 2)
+        // A rebuild's own load ends while the rebuild is still marked as running.
+        engine.sessionPreservingReloadInFlight = true
+        engine.recheckAirPlayRouteWhenSettled()
+        #expect(rechecks == 2)
+        engine.sessionPreservingReloadInFlight = false
+        #expect(rechecks == 3)
+        // A seek made while the load ran lands first.
+        engine.state = .loading
+        engine.recheckAirPlayRouteWhenSettled()
+        engine.isSeeking = true
+        engine.state = .paused
+        #expect(rechecks == 3)
+        engine.isSeeking = false
+        #expect(rechecks == 4)
+        // A load that failed or was stopped owes nothing to the next session.
+        engine.state = .loading
+        engine.recheckAirPlayRouteWhenSettled()
+        engine.stop()
+        engine.state = .playing
+        #expect(rechecks == 4)
+    }
+
+    /// The software route publishes `.paused` inside `load`. The reload started there superseded the load, so
+    /// the host's own `load()` threw `CancellationError` (AE#1542).
+    @Test("a receiver reported while a load runs is rechecked when the load returns")
+    @MainActor func owedRecheckWaitsForTheLoad() {
+        let engine = AetherEngine()
+        defer { engine.stop() }
+        var rechecks = 0
+        engine.airPlayRouteRecheckForTesting = { rechecks += 1 }
+        let generation = engine.loadGeneration
+        engine.beginLoadInFlight(generation)
+        engine.state = .loading
+        engine.recheckAirPlayRouteWhenSettled()
+        engine.state = .paused
+        #expect(rechecks == 0)
+        engine.endLoadInFlight(generation)
+        #expect(rechecks == 1)
+        // A load that returns while still loading is rechecked once its item is ready.
+        engine.beginLoadInFlight(generation)
+        engine.state = .loading
+        engine.recheckAirPlayRouteWhenSettled()
+        engine.endLoadInFlight(generation)
+        #expect(rechecks == 1)
+        engine.state = .paused
+        #expect(rechecks == 2)
+    }
+
     @Test("the host's 'show it on the TV' action is offered only where it moves the picture")
     func canMoveToReceiver() {
         #expect(AetherEngine.airPlayPictureCanMoveToReceiver(

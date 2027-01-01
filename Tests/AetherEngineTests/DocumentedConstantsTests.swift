@@ -171,6 +171,22 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("Values below 0.05 s are read as 0.05 s.", docs)
     }
 
+    /// docs/architecture-native.md › Source connections: when a slow connection is left behind (AE#1504).
+    func testSlowConnectionLimitsMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(AVIOReader.connStallTimeoutDefault, 20)
+        XCTAssertEqual(AVIOReader.trickleFloorBytesDefault, 2 * 1024 * 1024)
+        assertDocumented("Less than 2 MiB in 20 s (about 0.8 Mbit/s)", docs)
+        assertDocumented("Less than that average over 20 s from its first byte, or over a range", docs)
+        XCTAssertEqual(AVIOReader.connStallTimeoutDefault * AVIOReader.rangeRateSampleFraction, 1, accuracy: 0.001)
+        assertDocumented("A range is measured without its first second", docs)
+        XCTAssertEqual(AVIOReader.repeatReplacementFraction, 0.25)
+        assertDocumented("less than a quarter of the best rate since the last replacement", docs)
+        XCTAssertEqual(AVIOReader.stallRunwaySeconds, 1)
+        XCTAssertEqual(AVIOReader.winLowWater, 8 * 1024 * 1024)
+        assertDocumented("the window holds a second of playback again (8 MB at most)", docs)
+    }
+
     func testUntaggedStandardDefinitionBoundsMatchDocumentation() throws {
         XCTAssertTrue(ColorDescription.isStandardDefinition(width: 1279, height: 576))
         XCTAssertFalse(ColorDescription.isStandardDefinition(width: 1280, height: 576))
@@ -1192,6 +1208,7 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(LiveTimelineFold.thresholdSeconds, 10)
         XCTAssertEqual(LiveTimelineFold.shortForwardSeconds, 2)
         XCTAssertEqual(LiveTimelineFold.lossEvidenceSeconds, 1)
+        XCTAssertEqual(LiveTimelineFold.alignedLossEvidenceSeconds, 2)
         XCTAssertEqual(LiveTimelineFold.denseIntervalSeconds, 1)
         XCTAssertEqual(LiveTimelineFold.sharedClockSeconds, 3)
         XCTAssertEqual(LiveTimelineFold.shortBackwardSeconds, 1.5)
@@ -1202,6 +1219,9 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("a damaged video packet was read within 1 s before it", docs)
         assertDocumented("On a live source a forward jump of 2 s or more folds too", docs)
         assertDocumented("plays on for 1 s past the point the jump left from", docs)
+        assertDocumented("(2 s when the two clocks started apart", docs)
+        assertDocumented("lies 10 s or more outside the first stream's raw range since its last seam", docs)
+        assertDocumented("within 10 s of that range", docs)
         assertDocumented("A short jump that returns within 10 s", docs)
         assertDocumented("A stream whose packets lie 1 s or more apart", docs)
     }
@@ -1230,5 +1250,31 @@ final class DocumentedConstantsTests: XCTestCase {
     func testJOCProbeChannelCountMatchesDocumentation() throws {
         XCTAssertEqual(EAC3JOCObjectsProbe.decodedChannelCount, 8)
         assertDocumented("Both decodes write 8 channels (7.1)", try documentation())
+    }
+
+    // MARK: - Ring-headroom hold (docs/architecture-software.md)
+
+    func testLiveReadPacerNumbersMatchDocumentation() throws {
+        XCTAssertEqual(LiveReadPacer.defaultTimeHeadroomSeconds, 4)
+        XCTAssertEqual(LiveReadPacer.defaultMaxByteHeadroom, 8 << 20)
+        XCTAssertEqual(PacketRingBuffer.defaultChunkTargetBytes, 4 << 20)
+        XCTAssertEqual(LiveReadPacer.byteHeadroom(forCap: 2 << 30,
+                                                  chunkTargetBytes: PacketRingBuffer.defaultChunkTargetBytes), 8 << 20)
+        XCTAssertEqual(AudioLookaheadPolicy.targetLeadSeconds, 4)
+        XCTAssertEqual(AudioLookaheadPolicy.rebufferResumeLeadSeconds, 2)
+        XCTAssertEqual(LiveReadPacer.byteHoldMinimumLeadSeconds(forWindow: 300, strictRetention: false),
+                       AudioLookaheadPolicy.targetLeadSeconds)
+        XCTAssertEqual(LiveReadPacer.byteHoldMinimumLeadSeconds(forWindow: 12, strictRetention: true),
+                       AudioLookaheadPolicy.rebufferResumeLeadSeconds)
+        XCTAssertEqual(AVIOReader.liveWinHighWaterDefault, 64 * 1024 * 1024)
+        XCTAssertEqual(SoftwareLiveJoinPolicy.maximumSettleSeconds, 1.5)
+        let archSoftware = try sourceFile("docs/architecture-software.md")
+        assertDocumented("minus up to 4 s of headroom", archSoftware)
+        assertDocumented("minus up to 2 chunks, 8 MB at the default 4 MB chunk target", archSoftware)
+        assertDocumented("once at least `AudioLookaheadPolicy.targetLeadSeconds` (4 s) of unplayed media stands ahead of the cursor (2 s on a strict-retention ring, matching `rebufferResumeLeadSeconds`", archSoftware)
+        assertDocumented("64 MB `liveWinHighWaterDefault` backstop", archSoftware)
+        assertDocumented("up to 4 s plus one GOP", archSoftware)
+        assertDocumented("64 MB `liveWinHighWaterDefault` window", archSoftware)
+        assertDocumented("`maximumSettleSeconds` (1.5 s)", archSoftware)
     }
 }

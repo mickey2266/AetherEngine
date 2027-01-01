@@ -5,6 +5,20 @@ import AetherLibavutil
 
 @Suite("VideoRoutingPolicy (#107 interlaced H.264 deinterlace routing)")
 struct VideoRoutingPolicyTests {
+    @Test("a picture past DCI 4K is decoded smaller on a television and nowhere else")
+    func tooLargePictureIsDecodedSmaller() throws {
+        let eightK = try #require(VideoRoutingPolicy.reducedDecodeSize(width: 7680, height: 4320, isTelevision: true))
+        #expect(eightK.width == 3840 && eightK.height == 2160)
+        let scope = try #require(VideoRoutingPolicy.reducedDecodeSize(width: 7680, height: 3216, isTelevision: true))
+        #expect(scope.width == 3840 && scope.height == 1608)
+        let upright = try #require(VideoRoutingPolicy.reducedDecodeSize(width: 4320, height: 7680, isTelevision: true))
+        #expect(upright.width == 1214 && upright.height == 2160)
+        #expect(VideoRoutingPolicy.reducedDecodeSize(width: 3840, height: 2160, isTelevision: true) == nil)
+        #expect(VideoRoutingPolicy.reducedDecodeSize(width: 4096, height: 2304, isTelevision: true) == nil)
+        #expect(VideoRoutingPolicy.reducedDecodeSize(width: 7680, height: 4320, isTelevision: false) == nil)
+        #expect(!VideoRoutingPolicy.decodesBelowItsSize(width: 0, height: 0, isTelevision: true))
+    }
+
     @Test("interlaced H.264 routes to software for deinterlace")
     func interlacedH264Software() {
         for order in [AV_FIELD_TT, AV_FIELD_BB, AV_FIELD_TB, AV_FIELD_BT] {
@@ -200,6 +214,30 @@ struct VideoRoutingPolicyTests {
         #expect(VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
             codecID: AV_CODEC_ID_HEVC, dvProfile: nil, canHardwareDecode: { false }))
     }
+
+    #if !targetEnvironment(simulator)
+    @Test("a refused session does not send H.264 every device decodes to software")
+    func ordinaryH264IgnoresAPassingRefusal() {
+        func software(_ profile: Int32, _ format: AVPixelFormat, _ width: Int32, _ height: Int32,
+                      level: Int32 = 42) -> Bool {
+            VideoRoutingPolicy.forcesSoftwareForUndecodableFormat(
+                codecID: AV_CODEC_ID_H264, dvProfile: nil, h264Profile: profile, pixelFormat: format.rawValue,
+                h264Level: level, width: width, height: height, canHardwareDecode: { false })
+        }
+        for profile: Int32 in [66, 578, 77, 100] {
+            #expect(!software(profile, AV_PIX_FMT_YUV420P, 1920, 1088))
+            #expect(!software(profile, AV_PIX_FMT_YUVJ420P, 1080, 1920))
+        }
+        #expect(software(100, AV_PIX_FMT_YUV420P, 3840, 2160))
+        #expect(software(100, AV_PIX_FMT_YUV420P, 0, 0))
+        #expect(software(100, AV_PIX_FMT_YUV420P, 1920, 1080, level: 52))
+        #expect(software(100, AV_PIX_FMT_YUV420P, 1920, 1080, level: AV_LEVEL_UNKNOWN))
+        #expect(software(110, AV_PIX_FMT_YUV420P10LE, 1920, 1080))
+        #expect(software(122, AV_PIX_FMT_YUV422P, 1920, 1080))
+        #expect(software(88, AV_PIX_FMT_YUV420P, 720, 576))
+        #expect(software(AV_PROFILE_UNKNOWN, AV_PIX_FMT_YUV420P, 1920, 1080))
+    }
+    #endif
 
     @Test("HW-decodable H.264 / HEVC stays native (no Apple Silicon regression)")
     func decodableHEVCH264Native() {

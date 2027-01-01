@@ -1908,6 +1908,7 @@ extension AetherEngine {
         host.receiverHoldsMaster = { [weak self] in
             self?.airPlayActive == true && self?.airPlayServedMasterToReceiver == true
         }
+        host.receiverHoldsLastPlaylist = { [weak self] in self?.airPlayReceiverHoldsLastPlaylist == true }
         host.endJudgeSeconds = { [weak self] raw in self?.nativeEndJudgeSeconds(raw: raw) ?? raw }
         host.onWillAttachItem = { [weak self] in
             // The host owns this closure, so it reaches back for the host rather than capturing it.
@@ -2026,6 +2027,10 @@ extension AetherEngine {
             storeIn: &nativeCancellables
         )
         wireFailureHold(host: host)
+        host.$isReady
+            .first { $0 }
+            .sink { [weak self] _ in self?.watchForUnreportedReceiver() }
+            .store(in: &nativeCancellables)
         host.$timeControlStatus
             .sink { [weak self, weak host] status in
                 guard let self = self else { return }
@@ -2109,7 +2114,9 @@ extension AetherEngine {
             .sink { [weak self, weak host] reason in
                 // A cleared reason arrives just ahead of the status that ends the wait; that edge settles it.
                 // A held failure reads as a rebuffer whatever the wait says (`failureHoldAbsorbs`).
-                guard let self, let host, reason != nil, !self.failureHoldsPlay else { return }
+                guard let self, let host, reason != nil else { return }
+                self.watchForUnreportedReceiver()
+                guard !self.failureHoldsPlay else { return }
                 let startedPlaying = self.state == .playing || self.state == .paused
                 self.isBuffering = startedPlaying
                     && Self.nativeWaitIsRebuffer(status: host.timeControlStatus, reason: reason)
@@ -3763,6 +3770,8 @@ extension AetherEngine {
         lastInverseTelecine = preservedInverseTelecine
         sessionVideoTranscodeCodec = preservedVideoTranscode
         transcodeRouteReceiverAtLoad = preservedTranscodeReceiverAtLoad
+        // The stop above took the recheck a paused load still owed; this rebuild keeps the old answer.
+        airPlayRouteRecheckOwed = true
         airPlayTranscodeRefusalAwaitsLoad = preservedTranscodeRefusalAwaitsLoad
 
         // Custom sources: no URL to reopen; rebuild on the retained reader. Demuxer opens at byte 0; loadSoftware/loadNative seek to startPosition.

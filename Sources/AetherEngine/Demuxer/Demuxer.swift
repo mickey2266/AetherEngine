@@ -1535,11 +1535,9 @@ public final class Demuxer: @unchecked Sendable {
         // the cold-start state that only exists to serve them. Deliberately after probeStreams:
         // find_stream_info is where the trailing-index ping-pong lives, not avformat_open_input.
         avioProvider?.markOpenPhaseFinished()
-        // AIOStreams fork: the playback reader replaces a connection that runs below the media's
-        // mean rate, which it learns here, from the duration this open resolved. Side readers
-        // (subtitles, stills, probes) read at their own pace and are left out.
-        if openProfile.readerLabel == DemuxerOpenProfile.playback.readerLabel {
-            (avioProvider as? AVIOReader)?.noteMediaDuration(duration)
+        // AE#1504: only the reader that feeds playback has a rate to keep up with.
+        if !isLive, openProfile.sourceStorePriority == .playback, let reader = provider as? AVIOReader {
+            reader.noteSourceRate(bytesPerSecond: sourceBytesPerSecond)
         }
         promoteAlternativeTransferHLG()
         applyUntaggedVideoColor()
@@ -3074,6 +3072,14 @@ public final class Demuxer: @unchecked Sendable {
         let size = avio_size(pb)
         guard size > 0 else { return declared }
         return Self.discBitRate(sizeBytes: size, titleSeconds: titleSeconds, fallback: declared)
+    }
+
+    /// The average rate a connection is measured against (AE#1504), 0 when it is not known well enough. A
+    /// Matroska file that may declare its end timestamp as its duration (AE#1236) understates its rate, up to
+    /// 248 times in that report, and the Cues that settle it are not read yet when the open asks.
+    private var sourceBytesPerSecond: Double {
+        guard let ctx = formatContext, Self.ambiguousSpanShape(ctx) == nil else { return 0 }
+        return Double(bitRate) / 8
     }
 
     /// A host-declared size over a short title can pass Int64.max, which traps the conversion (audit DMX-202).

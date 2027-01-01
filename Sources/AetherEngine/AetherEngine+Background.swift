@@ -187,7 +187,9 @@ extension AetherEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.recomputeAirPlayPictureStaysLocal()
-                self?.recheckInterlaceRouteForAirPlayReceiver()
+                self?.recheckAirPlayRouteWhenSettled()
+                self?.watchForUnreportedReceiver()
+                self?.settleUnreportedReceiverLeaving()
             }
         }
         retainLifecycleObserver(routeObserver)
@@ -357,6 +359,7 @@ extension AetherEngine {
         settlePlayRequestedDuringLoad()
         settleOwedBackgroundAction()
         settleOwedUpscaleNativeReturn()
+        settleOwedAirPlayRouteRecheck()
     }
 
     /// AE#1117: the one place a play press held during a load is acted on. Runs before the owed
