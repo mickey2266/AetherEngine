@@ -3374,6 +3374,36 @@ extension AetherEngine {
         applyNativeSubtitleSelection(track: ordinal)
     }
 
+    // MARK: - Native rendition delay
+
+    /// Shifts the native WebVTT renditions, as `setSoftwareSubtitleDelay(_:)` does the cues composited into
+    /// software PiP frames. Non-finite values are ignored. AVKit keeps the segments it has fetched, so with a
+    /// rendition on display the selection is replayed once the value has settled, which makes AVKit fetch them
+    /// again under the playhead. The A/V clock, the host overlay and the sidecar renditions of the
+    /// `nativeRemoteHLS` bypass are not shifted.
+    public func setNativeSubtitleDelay(_ seconds: Double) {
+        guard seconds.isFinite, seconds != nativeSubtitleDelaySeconds else { return }
+        nativeSubtitleDelaySeconds = seconds
+        EngineLog.emit("[AetherEngine] native subtitle delay=\(seconds)s", category: .engine)
+        guard let session = nativeVideoSession else { return }
+        applyNativeSubtitleDelay(to: session)
+        nativeSubtitleDelayTask?.cancel()
+        nativeSubtitleDelayTask = Task { @MainActor [weak self, weak session] in
+            try? await Task.sleep(nanoseconds: AetherEngine.nativeSubtitleDelaySettleNanos)
+            guard !Task.isCancelled, let self, let session, self.nativeVideoSession === session,
+                  // A reload replays the selection onto its own item, whose stores take the delay as they are made.
+                  !self.sessionPreservingReloadInFlight else { return }
+            // Off leaves the ordinal behind (`clearSubtitle()`), and only the state says so.
+            guard let ordinal = self.nativeSubtitleReapplyOrdinal, self.nativeSubtitleSelectionState != .idle,
+                  !self.nativeSubtitleSelectionIsMarker else { return }
+            self.applyNativeSubtitleSelection(track: ordinal)
+        }
+    }
+
+    func applyNativeSubtitleDelay(to session: HLSVideoEngine) {
+        for store in session.nativeSubtitleCueStoresForSession { store.setDelaySeconds(nativeSubtitleDelaySeconds) }
+    }
+
     // MARK: - Session-preserving reload carryover (#170)
 
     /// True when `nativeSubtitleReapplyOrdinal` equals the active track's mapping through the

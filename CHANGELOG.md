@@ -10,6 +10,13 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **`setNativeSubtitleDelay(_:)` and `nativeSubtitleDelaySeconds`.** A subtitle delay the viewer set in the host's overlay
+  was lost in Picture in Picture, over AirPlay and on a wired external display, where AVPlayer draws the WebVTT
+  renditions. Their cues are now served at the delayed time, and a rendition on display is fetched again after a change.
+  Not confirmed on an AirPlay receiver yet. See [api.md](docs/api.md).
+
 ### Fixed
 
 - **ASS subtitles are readable in software Picture in Picture under `preserveASSMarkup`.** The window showed the raw

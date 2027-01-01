@@ -19,6 +19,8 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
     private let lock = NSLock()
     private var cues: [SubtitleCue] = []
     private var shiftSeconds: Double = 0
+    /// The host's subtitle delay (`setNativeSubtitleDelay(_:)`): how much later than its time a cue is served.
+    private var delaySeconds: Double = 0
     private var finished = false
     /// Sodalite#32: the pump tap and a side reader can feed the same store concurrently (and a producer
     /// restart re-reads a region), so appends dedup on (start, end, text, placement) instead of trusting the source.
@@ -64,6 +66,10 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
     }
 
     func setShiftSeconds(_ s: Double) { lock.lock(); shiftSeconds = s; lock.unlock() }
+
+    /// Moves the cues served, not the ones stored: the overlay's backfill reads those and has its own delay.
+    /// The read heads stay without it as well. They say how far the track is read, and a delay reads nothing.
+    func setDelaySeconds(_ s: Double) { lock.lock(); delaySeconds = s; lock.unlock() }
 
     /// Set once the reader has read the track to EOF, so a whole-program .vtt consumer knows every cue is present (Sodalite#32).
     func markFinished() { lock.lock(); finished = true; externalFill = .none; lock.unlock() }
@@ -171,6 +177,8 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
     /// request for a moment gets it cues.
     func isAboutToCover(start: Double, end: Double, horizon: Double) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        // The stretch of the track this window shows, which a delay moves.
+        let start = start - delaySeconds, end = end - delaySeconds
         guard let coverage else {
             let head = cues.isEmpty ? 0 : maxCueEndSeconds - shiftSeconds
             return head < end && (end <= head + horizon || head <= 0)
@@ -228,12 +236,12 @@ final class NativeSubtitleCueStore: @unchecked Sendable {
         return cues.sortedByStart(\.startTime)
     }
 
-    /// Cues overlapping `[start, end)` in AVPlayer-axis seconds, text only,
-    /// sorted by start.
+    /// Cues overlapping `[start, end)` in AVPlayer-axis seconds as they are shown, the host's delay
+    /// included, text only, sorted by start.
     func cuesInWindow(start: Double, end: Double) -> [(start: Double, end: Double, text: String)] {
         lock.lock()
         let snapshot = cues
-        let shift = shiftSeconds
+        let shift = shiftSeconds - delaySeconds
         lock.unlock()
         var out: [(start: Double, end: Double, text: String)] = []
         var served: Set<String> = []

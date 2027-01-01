@@ -1738,6 +1738,7 @@ extension AetherEngine {
             // at each position and is seek-robust; combined now with a COMPLETE store (read-to-EOF) so no window
             // is served empty (the earlier windowed sparse-fetch was tested with an incomplete parking reader).
             session.nativeSubtitleWholeProgram = false
+            applyNativeSubtitleDelay(to: session)
             session.subtitleStreamStartSeconds = startPosition ?? 0
             EngineLog.emit("[AetherEngine] native subtitle default ordinal=\(defaultOrdinal) wholeProgram=\(session.nativeSubtitleWholeProgram) prefLangs=\(loadedOptions.nativeSubtitlePreferredLanguages) trackLangs=\(nativeSubtitleTrackTable.map { $0.language ?? "?" })", category: .engine)
         }
@@ -1857,6 +1858,8 @@ extension AetherEngine {
             if !stores.isEmpty {
                 let shift = session.playlistShiftSeconds
                 stores.forEach { $0.setShiftSeconds(shift) }
+                // Again, for one set while the session was starting.
+                applyNativeSubtitleDelay(to: session)
                 nativeSubtitleReaderParams = (url: url, stores: stores)
                 // #88: load-declared external tracks fill their stores with one whole-file decode
                 // each (no side demuxer); embedded tracks keep the pump-tap / reader paths below.
