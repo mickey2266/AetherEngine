@@ -1313,7 +1313,7 @@ public final class AetherEngine: ObservableObject {
     /// Timing adjustment for the native WebVTT renditions AVPlayer draws (Picture in Picture, AirPlay, a wired
     /// external display), in media seconds. Positive values delay subtitles; negative values advance them.
     /// Persists across loads on this engine, as `softwareSubtitleDelaySeconds` does.
-    public private(set) var nativeSubtitleDelaySeconds: Double = 0
+    public internal(set) var nativeSubtitleDelaySeconds: Double = 0
     var nativeSubtitleDelayTask: Task<Void, Never>?
     /// A viewer nudging the delay sends one value after another; the rendition is fetched again for the last.
     nonisolated static let nativeSubtitleDelaySettleNanos: UInt64 = 700_000_000
