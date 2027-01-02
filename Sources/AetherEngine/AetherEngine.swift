@@ -175,7 +175,12 @@ public final class AetherEngine: ObservableObject {
     @Published public internal(set) var isSeeking: Bool = false {
         didSet {
             recomputePlaybackPhase()
-            if oldValue, !isSeeking { settleOwedAirPlayRouteRecheck() }
+            if oldValue, !isSeeking {
+                settleOwedAirPlayRouteRecheck()
+                // The landing's lines, without the wait for the drain loop's next beat. Once whatever
+                // lands the seek is done, as the clock is the landing's by then.
+                Task { @MainActor [weak self] in self?.requestSubtitleDrainTick() }
+            }
         }
     }
 
@@ -2245,6 +2250,10 @@ public final class AetherEngine: ObservableObject {
         behindSeconds: subtitleDrainBackscanSeconds, aheadSeconds: nil)
     nonisolated static let subtitleDrainJumpThresholdSeconds: Double = 2.5
     nonisolated static let subtitleDrainTickNanoseconds: UInt64 = 500_000_000
+    /// How far ahead of the playhead a line just read is due before the next beat could bring it, with
+    /// time left for the host to draw it, at up to 2x. See `watchForDueSubtitles`.
+    nonisolated static let subtitleArrivalLeadSeconds: Double = 2
+    nonisolated static let subtitleArrivalGatherNanoseconds: UInt64 = 30_000_000
     /// #271: per-tick decode cap for the overlay drainer, extended to the next PTS boundary
     /// (`SubtitleOverlayDrainer.batchEnd`). The drain window is bounded in seconds of content, so on
     /// a dense typeset track one window is thousands of packets and the loop holds the main actor

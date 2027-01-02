@@ -19,6 +19,10 @@ the public-API contract.
 
 ### Fixed
 
+- **The first lines of a start or a seek no longer wait for the drainer's next run.** Embedded text lines were handed over
+  every 0.5 s, so one due at once showed up to that much late. One due within 2 s is now handed over as it is read, and
+  a seek's lines as it lands. Lines that start together are also no longer lost when a run falls between them. See [Architecture › Harvest, store and drain](docs/architecture-native.md#harvest-store-and-drain).
+
 - **ASS subtitles are readable in software Picture in Picture under `preserveASSMarkup`.** The window showed the raw
   event line (`45,4,Default,,0,0,0,,Text{...}`), as the frame compositor drew each cue's text as it was. It now draws
   plain text, as the native route's rendition does, and a line repeated on several layers once. See

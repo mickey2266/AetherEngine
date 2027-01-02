@@ -69,6 +69,18 @@ enum SubtitleOverlayDrainer {
         return .decode(from: cursor.lastDecodedPts.nextUp, through: through)
     }
 
+    /// What a steady tick has left to decode of `entries`, which start AT the cursor's PTS.
+    ///
+    /// The reader can be in the middle of several lines that start together as a tick comes, and a
+    /// window that opens just past the cursor leaves the rest of them undecoded for good. They are
+    /// told by their harvest order: the run at the cursor was decoded up to `sequence`.
+    static func undecoded(_ entries: [StoredSubtitlePacket],
+                          after cursor: (pts: Double, sequence: UInt64)) -> [StoredSubtitlePacket] {
+        let run = entries.prefix { $0.ptsSeconds <= cursor.pts }
+        return run.filter { $0.ptsSeconds == cursor.pts && $0.sequence > cursor.sequence }
+            + entries[run.endIndex...]
+    }
+
     /// #271: how far into a PTS-ordered store window one tick may decode. The window is bounded in
     /// seconds of content (backscan + lead) and never in packets, so its size is set by the file's
     /// subtitle density; a typeset ASS track puts thousands of packets in one window and the decode

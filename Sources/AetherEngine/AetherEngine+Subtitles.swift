@@ -404,6 +404,27 @@ extension AetherEngine {
         }
     }
 
+    /// Text whose lines carry their own duration, so neither a bitmap nor a teletext track.
+    private func subtitleStreamIsTimedText(_ streamIndex: Int32) -> Bool {
+        guard let codec = subtitleTracks.first(where: { $0.id == Int(streamIndex) })?.codec else { return false }
+        return !Self.isBitmapSubtitleCodec(codec) && !Self.isTeletextSubtitleCodec(codec)
+    }
+
+    /// Has the store tell of the next line it's given that is due by the time the loop comes round. In
+    /// steady play none is, as the source is read further ahead than that; at a start and after a seek
+    /// the first ones are. Only text that carries its own duration: a bitmap set is closed by the packet
+    /// after it, and a teletext page by the next page.
+    private func watchForDueSubtitles(in store: SubtitlePacketStore, playhead: Double) {
+        let streams = embeddedSubtitleDrainTargets.values.filter { subtitleStreamIsTimedText($0) }
+        store.watchForArrival(on: Set(streams), through: playhead + Self.subtitleArrivalLeadSeconds) { [weak self] in
+            Task { @MainActor [weak self] in
+                // Those read with it come along, rather than each with a tick of its own.
+                try? await Task.sleep(nanoseconds: Self.subtitleArrivalGatherNanoseconds)
+                self?.requestSubtitleDrainTick()
+            }
+        }
+    }
+
     func stopSubtitleDrainer(reason: SubtitleDrainStopReason) {
         subtitleDrainerTask?.cancel()
         subtitleDrainerTask = nil
@@ -479,6 +500,8 @@ extension AetherEngine {
         let elapsed = subtitleDrainLastTickUptime.map { tickUptime - $0 } ?? 0
         subtitleDrainLastTickUptime = tickUptime
         var work = SubtitleDrainTickWork(playhead: playhead, seekGeneration: currentSeekGeneration)
+        // Before the packets are read below, so one stored meanwhile isn't missed.
+        if let sessionStore { watchForDueSubtitles(in: sessionStore, playhead: playhead) }
         for (channel, streamIndex) in subtitleDrainTargets {
             // #921: a sidecar channel drains its own store, which needs no session at all.
             guard let store = subtitlePacketStore(for: channel) else { continue }
@@ -563,8 +586,16 @@ extension AetherEngine {
                     tally: tally, isReset: isReset)
                 continue
             }
-            let entries = store.entries(streamIndex: streamIndex,
+            let entries: [StoredSubtitlePacket]
+            if !isReset, !isSidecar, let cursor = subtitleDrainCursors[channel],
+               subtitleStreamIsTimedText(streamIndex) {
+                entries = SubtitleOverlayDrainer.undecoded(
+                    store.entries(streamIndex: streamIndex, from: cursor.lastDecodedPts, through: window.through),
+                    after: (cursor.lastDecodedPts, cursor.lastDecodedSequence))
+            } else {
+                entries = store.entries(streamIndex: streamIndex,
                                         from: window.from, through: window.through)
+            }
             // #271: bound the batch, on a PTS boundary. The window is bounded in seconds of
             // content, so on a dense track it is thousands of packets and this loop has no
             // suspension point.

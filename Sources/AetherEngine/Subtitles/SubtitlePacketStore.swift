@@ -120,6 +120,8 @@ final class SubtitlePacketStore: @unchecked Sendable {
     private var seededBytesByStream: [Int32: Int] = [:]
     private var lastTouchByStream: [Int32: UInt64] = [:]
     private var touchCounter: UInt64 = 0
+    /// What `watchForArrival` waits for.
+    private var arrivalWatch: (streams: Set<Int32>, through: Double, arrived: @Sendable () -> Void)?
 
     init(perStreamByteCap: Int = SubtitlePacketStore.perStreamByteCap,
          aggregateByteCap: Int = SubtitlePacketStore.aggregateByteCap) {
@@ -132,6 +134,15 @@ final class SubtitlePacketStore: @unchecked Sendable {
     var totalRetainedBytes: Int {
         lock.lock(); defer { lock.unlock() }
         return totalBytes
+    }
+
+    /// Calls `arrived` once, for the next packet of `streams` that starts no later than `through`, which
+    /// is one the drain can't leave for its next beat without the line showing late. Each call replaces
+    /// the last one's watch. `arrived` is called with the store locked, on the thread that reads the
+    /// source: it may only hand the news on.
+    func watchForArrival(on streams: Set<Int32>, through: Double, _ arrived: @escaping @Sendable () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        arrivalWatch = streams.isEmpty ? nil : (streams, through, arrived)
     }
 
     /// #166: mark the currently selected drain targets (primary + secondary). Protected streams are
@@ -280,6 +291,10 @@ final class SubtitlePacketStore: @unchecked Sendable {
         touchCounter &+= 1
         lastTouchByStream[streamIndex] = touchCounter
         enforceAggregateCapLocked(justTouched: streamIndex)
+        if let watch = arrivalWatch, watch.streams.contains(streamIndex), ptsSeconds <= watch.through {
+            arrivalWatch = nil
+            watch.arrived()
+        }
     }
 
     /// Index within `run` of the packet `payload` duplicates, nil when it is new. A long run is
